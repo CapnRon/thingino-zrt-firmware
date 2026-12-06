@@ -25,9 +25,13 @@ insmod /lib/modules/jz_sfc.ko 2>/dev/null || true
 # initramfs, so the bind/fast-start does not wait for the system squashfs.
 mkdir -p /etc
 echo "zrt-init: early modules /lib/modules"
-ls -l /lib/modules/tx-isp-t23.ko 2>&1
-insmod /lib/modules/tx-isp-t23.ko fast_start=1 sensor_session_reinit=0 || \
-	echo "zrt-init: tx-isp insmod failed rc=$?"
+if [ -e /sys/module/tx_isp_t23 ]; then
+	echo "zrt-init: tx-isp built-in; skipping module insmod"
+else
+	ls -l /lib/modules/tx-isp-t23.ko 2>&1
+	insmod /lib/modules/tx-isp-t23.ko fast_start=1 sensor_session_reinit=0 || \
+		echo "zrt-init: tx-isp insmod failed rc=$?"
+fi
 # The sensor module and its IQ are also in the initramfs: bind the sensor
 # here, before the system squashfs, so the fast-start work can run without
 # waiting for a filesystem mount.
