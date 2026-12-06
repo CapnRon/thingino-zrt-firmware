@@ -36,8 +36,12 @@ fi
 # here, before the system squashfs, so the fast-start work can run without
 # waiting for a filesystem mount.
 ls -l /lib/modules/sensor_os02g10_t23.ko /etc/sensor/os02g10-t23.bin 2>&1
-insmod /lib/modules/sensor_os02g10_t23.ko || \
-	echo "zrt-init: sensor insmod failed rc=$?"
+if [ -d /sys/bus/i2c/drivers/os02g10 ]; then
+	echo "zrt-init: os02g10 sensor built-in; skipping module insmod"
+else
+	insmod /lib/modules/sensor_os02g10_t23.ko || \
+		echo "zrt-init: sensor insmod failed rc=$?"
+fi
 
 sysblk=$(awk -F: '/"system"/{print "mtdblock" substr($1,4)}' /proc/mtd)
 datblk=$(awk -F: '/"data"/{print "mtdblock" substr($1,4)}' /proc/mtd)
