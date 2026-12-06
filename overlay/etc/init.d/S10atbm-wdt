@@ -12,18 +12,15 @@ LOG=/var/log/boot-timing.log
 log() { mkdir -p /var/log; awk '{printf "%.3f ", $1}' /proc/uptime >> "$LOG"; echo "s10atbm-wdt: $*" >> "$LOG"; }
 
 start() {
-	[ -x /usr/bin/z7682_disable_wdt ] || return 0
+	[ -x /usr/bin/mcu_test ] || return 0
 	log start
 	(
 		n=0
-		while [ "$n" -lt 200 ]; do
-			if exec 9</dev/atbm_ioctl 2>/dev/null; then
-				exec 9<&-
-				if /usr/bin/z7682_disable_wdt 2>/dev/null; then
-					echo "ATBM6461: disable mcu wdt success (attempt $n)" >&2
-					log "wdt-disabled attempt=$n"
-					exit 0
-				fi
+		while [ "$n" -lt 300 ]; do
+			if /usr/bin/mcu_test --wdt_disable >/dev/null 2>&1; then
+				echo "ATBM6461: disable mcu wdt success (attempt $n)" >&2
+				log "wdt-disabled attempt=$n"
+				exit 0
 			fi
 			n=$((n + 1))
 			sleep 0.2
