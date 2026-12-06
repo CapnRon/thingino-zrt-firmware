@@ -5,10 +5,10 @@
 ################################################################################
 
 OPENIMP_SITE_METHOD = git
-OPENIMP_SITE = https://github.com/opensensor/openimp
+OPENIMP_SITE = https://github.com/Lu-Fi/openimp
 # Release candidate v2026.11.07-rc3 (b1d17615); the same tag is published
 # on the Lu-Fi/openimp open-stack fork.
-OPENIMP_VERSION = v2026.11.07-rc3
+OPENIMP_VERSION = 3bc32a10a3314266f4f0a66181f4699d2b7f1e16
 
 # Upstream describes OpenIMP as MIT but does not currently ship a top-level
 # license file for legal-info to collect.
