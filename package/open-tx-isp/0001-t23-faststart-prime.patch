@@ -1,0 +1,527 @@
+diff --git a/driver/t23/tx_isp_t23_core.c b/driver/t23/tx_isp_t23_core.c
+index 9259495..aed9108 100644
+--- a/driver/t23/tx_isp_t23_core.c
++++ b/driver/t23/tx_isp_t23_core.c
+@@ -9660,6 +9660,163 @@ static void regtrace_t23_pin_sensor_owner(void)
+ static bool regtrace_t23_sensor_identified;
+ static bool regtrace_t23_sensor_initialized;
+ static bool regtrace_t23_sensor_streaming;
++
++/* ---- boot-time fast start --------------------------------------------
++ *
++ * The vendor stack starts the ISP and primes frame channel 0 from the
++ * kernel (tx-isp-fast.c), so the first VIC frames land in the rmem ring
++ * before any userspace IMP session exists.  Do the same from the sensor
++ * bind: init the sensor (register table + IQ), stream the ISP, allocate the
++ * channel-0 IVDC ring in rmem and start it.  The later IMP EnableChn on a
++ * running channel takes the attach path.
++ *
++ * Enable with the module parameter fast_start=1 (the initramfs insmods it).
++ */
++static uint regtrace_t23_source_sensor_width;
++static uint regtrace_t23_source_sensor_height;
++
++static int regtrace_t23_fast_start_enable;
++module_param_named(fast_start, regtrace_t23_fast_start_enable, int, 0644);
++MODULE_PARM_DESC(fast_start,
++                 "Start the ISP + channel-0 ring from the sensor bind (boot-time capture before userspace)");
++
++static int regtrace_t23_call_sensor_core_init(const char *reason);
++static int regtrace_t23_txisp_stream(int enable, const char *reason);
++static int regtrace_t23_ivdc_reqbufs(unsigned int w, unsigned int h);
++static int regtrace_framechan_stream_on(struct file *file, int channel);
++static void regtrace_t23_ivdc_stream(bool on);
++static int regtrace_t23_set_ncu(u32 paddr, u32 size, u32 mode);
++static u32 regtrace_t23_ncu_size(u32 mode);
++
++static struct work_struct regtrace_t23_fast_start_work;
++static bool regtrace_t23_fast_start_attach_pending;
++static bool regtrace_t23_fast_start_done;
++
++/*
++ * Prime channel 0 with whole NV12 frame buffers from the kernel, exactly at
++ * the rmem addresses the vendor fast path uses: rmem base holds the NCU, the
++ * frame pool starts at the next 4 KiB boundary.  openimp's AddSensor puts its
++ * NCU at the same base and its VBM pool right behind it, so the app attaches
++ * to these already-capturing buffers.
++ */
++#define REGTRACE_T23_FAST_PRIME_NRVBS 2
++
++struct regtrace_t23_frame_image_format;
++
++static int regtrace_t23_program_msca_format(
++    int channel, struct regtrace_t23_frame_image_format *format);
++static int regtrace_framechan_record_qbuf(int channel, const uint32_t *words);
++static int regtrace_t23_fast_prime_channel(unsigned int w, unsigned int h);
++static void regtrace_t23_fast_prime_status(struct work_struct *work);
++static DECLARE_DELAYED_WORK(regtrace_t23_fast_prime_status_work,
++                            regtrace_t23_fast_prime_status);
++static void regtrace_t23_fast_prime_late_status(struct work_struct *work);
++static DECLARE_DELAYED_WORK(regtrace_t23_fast_prime_late_work,
++                            regtrace_t23_fast_prime_late_status);
++static unsigned long regtrace_t23_fast_start_jiffies;
++static unsigned long regtrace_t23_fast_prime_first_done;
++static unsigned long regtrace_t23_fast_prime_first_dqbuf;
++
++static void regtrace_t23_fast_start_workfn(struct work_struct *work)
++{
++    unsigned int w = 1920, h = 1080;
++    int ret, i;
++
++    (void)work;
++    if (!regtrace_t23_fast_start_enable || !regtrace_t23_sensor_sd ||
++        !regtrace_t23_valid_ptr((uintptr_t)regtrace_t23_sensor_sd)) {
++        printk(KERN_WARNING "t23: fast-start: no bound sensor, skipped\n");
++        return;
++    }
++    if (regtrace_t23_source_sensor_width)
++        w = regtrace_t23_source_sensor_width;
++    if (regtrace_t23_source_sensor_height)
++        h = regtrace_t23_source_sensor_height;
++    printk(KERN_WARNING "t23: fast-start begin %ux%u\n", w, h);
++    regtrace_t23_fast_start_jiffies = jiffies;
++
++    /* Retry only the sensor init here: the sensor ops appear with the probe.
++     * The IQ in /etc/sensor resolves only after zrt-init switched root, so
++     * the stream is started later, from the /proc/jz/fast-start write that
++     * F00modules does once the system squashfs is up (running the stream
++     * retries across switch_root wedged the userspace bring-up). */
++    for (i = 0; i < 100; i++) {
++        ret = regtrace_t23_call_sensor_core_init("fast-start");
++        if (!ret)
++            break;
++        private_msleep(20);
++    }
++    printk(KERN_WARNING "t23: fast-start sensor init ret=%d after %dms\n",
++           ret, i * 20);
++    if (ret)
++        return;
++
++    /* vendor tx-isp-fast.c: NCU at rmem base + /proc/ncubuf_len.
++     * With the sensor bound from the initramfs the rmem driver may not have
++     * published its window yet (iq18 second boot: state 0 -> paddr 0), so
++     * wait for it instead of aborting the whole fast start. */
++    {
++        u32 ncu_size = regtrace_t23_ncu_size(0);
++        int ncu_ret = -EINVAL;
++        int rmem_wait;
++
++        for (rmem_wait = 0; rmem_wait < 100; rmem_wait++) {
++            tx_isp_rmem_probe();
++            if (tx_isp_rmem_window.state == 1)
++                break;
++            private_msleep(20);
++        }
++        printk(KERN_WARNING "t23: fast-start rmem state=%d after %dms base=0x%x\n",
++               tx_isp_rmem_window.state, rmem_wait * 20,
++               tx_isp_rmem_window.state == 1 ? tx_isp_rmem_window.base : 0);
++        if (tx_isp_rmem_window.state == 1 && ncu_size)
++            ncu_ret = regtrace_t23_set_ncu(tx_isp_rmem_window.base,
++                                           ncu_size, 0);
++        printk(KERN_WARNING "t23: fast-start NCU ret=%d paddr=0x%x size=%u\n",
++               ncu_ret,
++               tx_isp_rmem_window.state == 1 ? tx_isp_rmem_window.base : 0,
++               ncu_size);
++        if (ncu_ret)
++            return;
++    }
++
++    ret = regtrace_t23_txisp_stream(1, "fast-start");
++    printk(KERN_WARNING "t23: fast-start isp stream ret=%d\n", ret);
++    if (ret)
++        return;
++
++    ret = regtrace_t23_fast_prime_channel(w, h);
++    printk(KERN_WARNING "t23: fast-start channel prime ret=%d\n", ret);
++    if (!ret) {
++        schedule_delayed_work(&regtrace_t23_fast_prime_status_work,
++                              msecs_to_jiffies(500));
++        schedule_delayed_work(&regtrace_t23_fast_prime_late_work,
++                              msecs_to_jiffies(3000));
++    }
++
++    /*
++     * Do not force IVDC direct mode or allocate the driver's own IVDC ring
++     * here: with no app-owned consumer that wedged the ISP/IVDC right after
++     * the prime (five field runs).  The fast-start primes the sensor and the
++     * ISP stream only; rvd's EnableChn sets up and drains its own channel,
++     * and the attach path above keeps this ISP stream instead of resetting
++     * it.  The deterministic app-buffer/channel prime for pre-rvd frames is
++     * the later contract step.
++     */
++    regtrace_t23_fast_start_done = true;
++    regtrace_t23_fast_start_attach_pending = true;
++    printk(KERN_WARNING "t23: fast-start done (sensor+ISP primed)\n");
++}
++
++static void regtrace_t23_fast_start_schedule(void)
++{
++    /* One-shot: the fast-start already primed the sensor/ISP/ring.  The
++     * app's AddSensor re-binds the sensor, which lands here again; a second
++     * run reset the ISP block/IVDC under the rvd session and wedged it. */
++    if (regtrace_t23_fast_start_enable && !regtrace_t23_fast_start_done)
++        schedule_work(&regtrace_t23_fast_start_work);
++}
++
+ /*
+  * openimp #1014: stock 1.3.0 tx-isp-t23.ko (7695c89c) brings the sensor up
+  * again for every IMP session: between two streamer runs the sensor does not
+@@ -9957,6 +10114,7 @@ void tx_isp_t23_sinfo_sensor_bound(void *subdev, struct module *owner)
+     regtrace_t23_seed_sensor_caches("sensor-bind");
+     printk(KERN_INFO "t23: sensor bind sd=%p owner=%p\n",
+            sd, owner);
++    regtrace_t23_fast_start_schedule();
+ }
+ 
+ void tx_isp_t23_sinfo_sensor_unbound(void *subdev, struct module *owner)
+@@ -9972,6 +10130,38 @@ void tx_isp_t23_sinfo_sensor_unbound(void *subdev, struct module *owner)
+     }
+ }
+ 
++static ssize_t regtrace_t23_fast_start_proc_write(struct file *file,
++                                                  const char __user *buf,
++                                                  size_t len, loff_t *ppos)
++{
++    (void)file; (void)buf; (void)ppos;
++    printk(KERN_WARNING "t23: fast-start triggered from userspace\n");
++    schedule_work(&regtrace_t23_fast_start_work);
++    return len;
++}
++
++static struct file_operations regtrace_t23_fast_start_proc_fops = {
++    .owner = THIS_MODULE,
++    .write = regtrace_t23_fast_start_proc_write,
++};
++
++static ssize_t regtrace_t23_ncubuf_len_read(struct file *file, char __user *buf,
++                                             size_t size, loff_t *ppos)
++{
++    char tmp[32];
++    int n;
++
++    (void)file;
++    n = scnprintf(tmp, sizeof(tmp), "len=%u\n", regtrace_t23_ncu_size(0));
++    return simple_read_from_buffer(buf, size, ppos, tmp, n);
++}
++
++static const struct file_operations regtrace_t23_ncubuf_len_fops = {
++    .owner = THIS_MODULE,
++    .read = regtrace_t23_ncubuf_len_read,
++    .llseek = default_llseek,
++};
++
+ static int regtrace_t23_vin_proc_init(void)
+ {
+     regtrace_t23_isp_proc_root = proc_mkdir("jz/isp", NULL);
+@@ -10007,6 +10197,15 @@ static int regtrace_t23_vin_proc_init(void)
+     /* openimp #1103: the vendor names the VIN node isp-w00 (0444, video_input_cmd_fops); "vin" stays as the
+      * open alias (README, beyond vendor) */
+     proc_create("isp-w00", 0444, regtrace_t23_isp_proc_root, &video_input_cmd_fops);
++    /* userspace trigger for the boot-time fast start (F00modules, once the
++     * system squashfs is mounted and /etc/sensor resolves) */
++    proc_create("fast-start", 0200, regtrace_t23_isp_proc_root,
++                &regtrace_t23_fast_start_proc_fops);
++    /* vendor tx_isp_init creates /proc/ncubuf_len; the fast-start libimp
++     * reads len=<size> to preallocate the NCU */
++
++    if (!proc_create("ncubuf_len", 0444, NULL, &regtrace_t23_ncubuf_len_fops))
++        printk(KERN_WARNING "t23: /proc/ncubuf_len not created\n");
+     t23_proc_more_create();
+ 
+     return 0;
+@@ -10431,8 +10630,6 @@ static uint regtrace_t23_source_ae_stats_irqs;
+ static uint regtrace_t23_source_ae_stats_snapshots;
+ static uint regtrace_t23_source_ae_force_packed;
+ static uint regtrace_t23_source_total_gain_q16;
+-static uint regtrace_t23_source_sensor_width;
+-static uint regtrace_t23_source_sensor_height;
+ static uint regtrace_t23_source_sensor_mbus_code;
+ static uint regtrace_t23_source_sensor_min_it;
+ static uint regtrace_t23_source_sensor_max_it;
+@@ -15754,6 +15951,22 @@ static u32 regtrace_mdns_malloc_size(u32 mode, u32 width, u32 height)
+     return layout.used_size + pad;
+ }
+ 
++/* Size the app's NCU buffer must be: MDNS uses plus the optional crumb page
++ * and MSCA scratch area.  /proc/ncubuf_len and GET_BUF report the same. */
++static u32 regtrace_t23_ncu_size(u32 mode)
++{
++    u32 size = regtrace_mdns_malloc_size(mode & 0xffU,
++                                         regtrace_t23_source_sensor_width,
++                                         regtrace_t23_source_sensor_height);
++
++    if (size && regtrace_t23_crumbs == 1)
++        size += T23_CRUMB_PAGE_BYTES;
++    if (size && regtrace_t23_msca_scratch)
++        size += t23_scratch_bytes(regtrace_t23_source_sensor_width,
++                                  regtrace_t23_source_sensor_height);
++    return size;
++}
++
+ static long regtrace_tx_isp_enuminput(unsigned long arg)
+ {
+     struct regtrace_v4l2_input input;
+@@ -15794,16 +16007,7 @@ static long regtrace_tx_isp_getbuf(unsigned long arg)
+         return -EFAULT;
+ 
+     info.paddr = 0;
+-    info.size = regtrace_mdns_malloc_size(info.mode & 0xffU,
+-                                          regtrace_t23_source_sensor_width,
+-                                          regtrace_t23_source_sensor_height);
+-    /* one more page for the hang crumbs (regtrace_t23_crumb_attach()) */
+-    if (info.size && regtrace_t23_crumbs == 1)
+-        info.size += T23_CRUMB_PAGE_BYTES;
+-    /* the MSCA scratch area at the end (regtrace_tx_isp_setbuf()) */
+-    if (info.size && regtrace_t23_msca_scratch)
+-        info.size += t23_scratch_bytes(regtrace_t23_source_sensor_width,
+-                                       regtrace_t23_source_sensor_height);
++    info.size = regtrace_t23_ncu_size(info.mode);
+ 
+     if (copy_to_user((void __user *)arg, &info, sizeof(info)))
+         return -EFAULT;
+@@ -15910,59 +16114,54 @@ static void regtrace_t23_scratch_attach(u32 paddr, u32 size, u32 used,
+                paddr, size, bytes, mdns_size);
+ }
+ 
+-static long regtrace_tx_isp_setbuf(unsigned long arg)
++static int regtrace_t23_set_ncu(u32 paddr, u32 size, u32 mode)
+ {
+-    struct regtrace_isp_buf_info info;
+     u32 used;
+     u32 mdns_size;
+ 
+-    if (!arg)
+-        return -EINVAL;
+-    if (copy_from_user(&info, (const void __user *)arg, sizeof(info)))
+-        return -EFAULT;
+-    if (!info.paddr || !info.size)
++    if (!paddr || !size)
+         return -EINVAL;
+     /*
+      * Review2 M2: the MDNS engine writes its reference frames here every
+      * frame; the buffer must lie in rmem like a QBUF frame buffer.
+      */
+-    used = regtrace_mdns_malloc_size(info.mode & 0xffU,
++    used = regtrace_mdns_malloc_size(mode & 0xffU,
+                                      regtrace_t23_source_sensor_width,
+                                      regtrace_t23_source_sensor_height);
+     mdns_size = used;
+-    if (tx_isp_qbuf_phys_check(info.paddr, used ? used : info.size)) {
++    if (tx_isp_qbuf_phys_check(paddr, used ? used : size)) {
+         printk_ratelimited(KERN_WARNING
+                            "t23: MDNS SET_BUF paddr=0x%x need=0x%x outside rmem%s\n",
+-                           info.paddr, used,
++                           paddr, used,
+                            regtrace_t23_qbuf_guard ? ", rejected" : " (qbuf_guard=0, accepted)");
+         if (regtrace_t23_qbuf_guard)
+             return -EINVAL;
+     }
+ 
+-    used = tisp_mdns_set_malloc_cfg(info.mode & 0xffU,
++    used = tisp_mdns_set_malloc_cfg(mode & 0xffU,
+                                     regtrace_t23_source_sensor_width,
+                                     regtrace_t23_source_sensor_height,
+-                                    info.paddr);
+-    if (used > info.size) {
++                                    paddr);
++    if (used > size) {
+         tisp_mdns_malloc_reflash();
+         printk(KERN_ERR
+                "t23: MDNS buffer too small paddr=0x%x size=0x%x need=0x%x\n",
+-               info.paddr, info.size, used);
++               paddr, size, used);
+         return -EINVAL;
+     }
+ 
+-    regtrace_t23_source_mdns_mode = info.mode & 0xffU;
+-    regtrace_t23_source_mdns_paddr = info.paddr;
+-    regtrace_t23_source_mdns_size = info.size;
++    regtrace_t23_source_mdns_mode = mode & 0xffU;
++    regtrace_t23_source_mdns_paddr = paddr;
++    regtrace_t23_source_mdns_size = size;
+     regtrace_t23_source_mdns_used = used;
+     regtrace_t23_source_mdns_set_count++;
+     /* the engine must not reach into the crumb page */
+     if (used <= mdns_size)
+-        regtrace_t23_crumb_attach(info.paddr, info.size, mdns_size);
+-    regtrace_t23_scratch_attach(info.paddr, info.size, used, mdns_size);
++        regtrace_t23_crumb_attach(paddr, size, mdns_size);
++    regtrace_t23_scratch_attach(paddr, size, used, mdns_size);
+     printk(KERN_WARNING
+            "t23: MDNS DMA mode=%u paddr=0x%x size=0x%x used=0x%x ctrl=0x%x/%x bases=%x/%x/%x/%x/%x/%x/%x/%x/%x\n",
+-           info.mode & 0xffU, info.paddr, info.size, used,
++           mode & 0xffU, paddr, size, used,
+            system_reg_read(0x7810U), system_reg_read(0x7814U),
+            system_reg_read(0x7820U), system_reg_read(0x7828U),
+            system_reg_read(0x7830U), system_reg_read(0x7840U),
+@@ -15971,6 +16170,16 @@ static long regtrace_tx_isp_setbuf(unsigned long arg)
+            system_reg_read(0x7868U));
+     return 0;
+ }
++static long regtrace_tx_isp_setbuf(unsigned long arg)
++{
++    struct regtrace_isp_buf_info info;
++
++    if (!arg)
++        return -EINVAL;
++    if (copy_from_user(&info, (const void __user *)arg, sizeof(info)))
++        return -EFAULT;
++    return regtrace_t23_set_ncu(info.paddr, info.size, info.mode);
++}
+ 
+ static long regtrace_tx_isp_get_sensor_input(unsigned long arg)
+ {
+@@ -18085,6 +18294,105 @@ static int regtrace_t23_ivdc_qbuf(const uint32_t *words)
+     return 0;
+ }
+ 
++/*
++ * Prime channel 0 with whole NV12 frame buffers from the kernel, exactly at
++ * the rmem addresses the vendor fast path uses: rmem base holds the NCU, the
++ * frame pool starts at the next 4 KiB boundary.  openimp's AddSensor puts its
++ * NCU at the same base and its VBM pool right behind it, so the app attaches
++ * to these already-capturing buffers.
++ */
++#define REGTRACE_T23_FAST_PRIME_NRVBS 2
++
++static int regtrace_t23_program_msca_format(
++    int channel, struct regtrace_t23_frame_image_format *format);
++static int regtrace_framechan_record_qbuf(int channel, const uint32_t *words);
++static int regtrace_t23_fast_prime_channel(unsigned int w, unsigned int h)
++{
++    struct regtrace_t23_frame_image_format fmt;
++    struct tx_isp_nv12_layout layout;
++    uint32_t words[TX_ISP_FRAME_WORD_COUNT];
++    u32 ncu_size, base, frame_size;
++    int i, ret;
++
++    if (t23_ivdc_direct_mode == 1)
++        return 0;
++    if (tx_isp_rmem_window.state != 1)
++        return -EINVAL;
++    ncu_size = regtrace_t23_ncu_size(0);
++    if (!ncu_size)
++        return -EINVAL;
++    base = tx_isp_rmem_window.base + ALIGN(ncu_size, 4096);
++    memset(&layout, 0, sizeof(layout));
++    ret = tx_isp_nv12_layout_build(w, h, 1, 16, &layout);
++    if (ret)
++        return ret;
++    frame_size = layout.sizeimage;
++    if (!frame_size)
++        return -EINVAL;
++
++    memset(&fmt, 0, sizeof(fmt));
++    fmt.pix.width = w;
++    fmt.pix.height = h;
++    ret = regtrace_t23_program_msca_format(0, &fmt);
++    if (ret) {
++        printk(KERN_WARNING "t23: fast-start prime set_fmt ret=%d\n", ret);
++        return ret;
++    }
++
++    for (i = 0; i < REGTRACE_T23_FAST_PRIME_NRVBS; i++) {
++        memset(words, 0, sizeof(words));
++        words[TX_ISP_FRAME_WORD_INDEX] = i;
++        words[TX_ISP_FRAME_WORD_TYPE] = 1;      /* VIDEO_CAPTURE */
++        words[TX_ISP_FRAME_WORD_MEMORY] = 2;    /* USERPTR */
++        words[TX_ISP_FRAME_WORD_DMA] = base + i * frame_size;
++        words[TX_ISP_FRAME_WORD_LENGTH] = frame_size;
++        words[TX_ISP_FRAME_WORD_RESERVED2] = 2;
++        ret = regtrace_framechan_record_qbuf(0, words);
++        if (ret) {
++            printk(KERN_WARNING "t23: fast-start prime qbuf%d ret=%d\n",
++                   i, ret);
++            return ret;
++        }
++    }
++
++    ret = regtrace_framechan_stream_on(NULL, 0);
++    printk(KERN_WARNING
++           "t23: fast-start prime chan0 base=0x%x frame=0x%x n=%d ret=%d\n",
++           base, frame_size, REGTRACE_T23_FAST_PRIME_NRVBS, ret);
++    return ret;
++}
++
++static void regtrace_t23_fast_prime_status(struct work_struct *work)
++{
++    (void)work;
++    printk(KERN_WARNING
++           "t23: fast-start prime status ch0 done=%u total=%u unmatched=%u "
++           "mask=0x%x vic=%d msca=0x%x qbufs=%u\n",
++           regtrace_framechan_done_count[0],
++           regtrace_framechan_done_total[0],
++           regtrace_framechan_done_unmatched[0],
++           regtrace_framechan_stream_mask, (int)regtrace_t23_vic_streaming,
++           system_reg_read(0xd040U), regtrace_framechan_qbuf_count[0]);
++}
++
++static void regtrace_t23_fast_prime_late_status(struct work_struct *work)
++{
++    unsigned long base = regtrace_t23_fast_start_jiffies;
++
++    (void)work;
++    printk(KERN_WARNING
++           "t23: fast-start late status ch0 done=%u total=%u qbufs=%u "
++           "first_done=%ldms first_dqbuf=%ldms mask=0x%x vic=%d\n",
++           regtrace_framechan_done_count[0],
++           regtrace_framechan_done_total[0],
++           regtrace_framechan_qbuf_count[0],
++           regtrace_t23_fast_prime_first_done ?
++               (long)jiffies_to_msecs(regtrace_t23_fast_prime_first_done - base) : -1L,
++           regtrace_t23_fast_prime_first_dqbuf ?
++               (long)jiffies_to_msecs(regtrace_t23_fast_prime_first_dqbuf - base) : -1L,
++           regtrace_framechan_stream_mask, (int)regtrace_t23_vic_streaming);
++}
++
+ static int regtrace_framechan_record_qbuf(int channel, const uint32_t *words)
+ {
+     struct tx_isp_nv12_buffer buffer;
+@@ -18262,6 +18570,8 @@ static void regtrace_t23_ivdc_frame_start(void)
+         regtrace_framechan_done_head[0] = (head + 1U) % REGTRACE_FRAMECHAN_DONE_SLOTS;
+         regtrace_framechan_done_count[0]++;
+         regtrace_framechan_done_total[0]++;
++        if (!regtrace_t23_fast_prime_first_done)
++            regtrace_t23_fast_prime_first_done = jiffies;
+         regtrace_t23_ivdc_frames++;
+         break;
+     }
+@@ -18803,6 +19113,13 @@ static long regtrace_framechan_repair_dqbuf(int channel, unsigned long arg,
+             (slot + 1U) % REGTRACE_FRAMECHAN_DONE_SLOTS;
+         regtrace_framechan_done_count[channel]--;
+         spin_unlock_irqrestore(&regtrace_framechan_done_lock, flags);
++        if (channel == 0 && regtrace_t23_fast_start_done &&
++            !regtrace_t23_fast_prime_first_dqbuf) {
++            regtrace_t23_fast_prime_first_dqbuf = jiffies;
++            printk(KERN_WARNING "t23: fast-start first app DQBUF paddr=0x%x at %ldms\n",
++                   done.userptr,
++                   (long)jiffies_to_msecs(jiffies - regtrace_t23_fast_start_jiffies));
++        }
+ 
+         words[TX_ISP_FRAME_WORD_INDEX] = done.index;
+         words[TX_ISP_FRAME_WORD_DMA] = done.userptr;
+@@ -19393,6 +19710,15 @@ static int regtrace_t23_txisp_stream_locked(int enable, const char *reason)
+         regtrace_t23_txisp_streaming = enable != 0;
+         return 0;
+     }
++    /* fast-start attach: rvd's first userspace STREAMON must adopt the
++     * already-running ISP instead of resetting the block and wiping the
++     * primed sensor/IVDC state. */
++    if (enable && regtrace_t23_fast_start_attach_pending &&
++        regtrace_t23_txisp_streaming) {
++        regtrace_t23_fast_start_attach_pending = false;
++        printk(KERN_WARNING "t23: fast-start attach: ISP already streaming, reset skipped\n");
++        return 0;
++    }
+     if (enable) {
+         int ret;
+ 
+@@ -87240,6 +87566,8 @@ int32_t __init init_module(void)
+     regtrace_t23_msca_scratch = t23_scratch_enabled(regtrace_t23_msca_scratch,
+                                                     t23_ivdc_direct_mode);
+     regtrace_patch_relocated_data();
++    INIT_WORK(&regtrace_t23_fast_start_work,
++              regtrace_t23_fast_start_workfn);
+ #ifdef REGTRACE_KERNEL_TREE_BUILD
+     regtrace_framechan_done_init();
+     ret = tx_isp_sinfo_init();
