@@ -1,0 +1,28 @@
+--- a/drivers/mmc/core/core.c
++++ b/drivers/mmc/core/core.c
+@@ -167,8 +167,23 @@
+  */
+ void mmc_request_done(struct mmc_host *host, struct mmc_request *mrq)
+ {
+-	struct mmc_command *cmd = mrq->cmd;
+-	int err = cmd->error;
++	struct mmc_command *cmd;
++	int err;
++
++	/*
++	 * A stale or double-completed request can reach here from the SDIO
++	 * interrupt path with mrq->cmd already cleared. Dropping it is better
++	 * than a NULL dereference in interrupt context (Observed on T23ZN /
++	 * ATBM6461: mmc_request_done, BadVA 0x20, ~51 s after boot).
++	 */
++	if (!mrq || !mrq->cmd) {
++		pr_err("%s: ignoring request without command\n",
++		       mmc_hostname(host));
++		return;
++	}
++
++	cmd = mrq->cmd;
++	err = cmd->error;
+ 
+ 	if (err && cmd->retries && mmc_host_is_spi(host)) {
+ 		if (cmd->resp[0] & R1_SPI_ILLEGAL_COMMAND)

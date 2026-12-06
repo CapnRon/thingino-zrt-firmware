@@ -1,0 +1,127 @@
+--- a/drivers/mmc/host/jzmmc_v12.c
++++ b/drivers/mmc/host/jzmmc_v12.c
+@@ -382,6 +382,27 @@
+ 	clear_msc_irq(host, IFLG_END_CMD_RES);
+ }
+ 
++static void jzmmc_request_done(struct jzmmc_host *host)
++{
++	struct mmc_request *mrq = host->mrq;
++
++	if (!mrq)
++		return;
++
++	/*
++	 * Clear the in-flight request before handing it to mmc core. The data
++	 * IRQ and the request timeout can otherwise both reach mmc_request_done
++	 * with the same (already freed) request, which is a NULL/dangling
++	 * dereference inside mmc_request_done (seen on T23ZN at ~51 s).
++	 */
++	host->mrq = NULL;
++	host->cmd = NULL;
++	host->data = NULL;
++	host->state = STATE_IDLE;
++
++	mmc_request_done(host->mmc, mrq);
++}
++
+ static void jzmmc_data_done(struct jzmmc_host *host)
+ {
+ 	struct mmc_data *data = host->data;
+@@ -395,7 +416,7 @@
+ 	}
+ 
+ 	del_timer_sync(&host->request_timer);
+-	mmc_request_done(host->mmc, host->mrq);
++	jzmmc_request_done(host);
+ }
+ 
+ /*------------------------End functional functions-------------------------*/
+@@ -434,7 +455,7 @@
+ 		if (!data) {
+ 			host->state = STATE_IDLE;
+ 			del_timer_sync(&host->request_timer);
+-			mmc_request_done(host->mmc, host->mrq);
++			jzmmc_request_done(host);
+ 			break;
+ 		}
+ 		host->state = STATE_WAITING_DATA;
+@@ -494,7 +515,7 @@
+ 		}
+ 		del_timer_sync(&host->request_timer);
+ 		host->state = STATE_IDLE;
+-		mmc_request_done(host->mmc, host->mrq);
++		jzmmc_request_done(host);
+ 		break;
+ 	}
+ 
+@@ -551,7 +572,7 @@
+ 			host->data->bytes_xfered = 0;
+ 			del_timer_sync(&host->request_timer);
+ 			host->state = STATE_IDLE;
+-			mmc_request_done(host->mmc, host->mrq);
++			jzmmc_request_done(host);
+ 			goto out;
+ 		}
+ 		host->state = STATE_ERROR;
+@@ -902,7 +923,7 @@
+ 		del_timer_sync(&host->request_timer);
+ 		if (!(host->pdata->pio_mode))
+ 			disable_pio_mode(host);
+-		mmc_request_done(host->mmc, host->mrq);
++		jzmmc_request_done(host);
+ 	} else {
+ 
+ 		jzmmc_dma_start(host, data);
+@@ -944,13 +965,13 @@
+ 		if (wait_cmd_response(host) < 0) {
+ 			cmd->error = -ETIMEDOUT;
+ 			del_timer_sync(&host->request_timer);
+-			mmc_request_done(host->mmc, host->mrq);
++			jzmmc_request_done(host);
+ 			return;
+ 		}
+ 		jzmmc_command_done(host, host->cmd);
+ 		if (!host->data) {
+ 			del_timer_sync(&host->request_timer);
+-			mmc_request_done(host->mmc, host->mrq);
++			jzmmc_request_done(host);
+ 		}
+ 	}
+ }
+@@ -1080,7 +1101,7 @@
+ 		}
+ 		host->cmd->error = -ENOMEDIUM;
+ 		host->state = STATE_IDLE;
+-		mmc_request_done(host->mmc, host->mrq);
++		jzmmc_request_done(host);
+ 	}
+ 
+ 	if(host->timeout_state == 1){
+@@ -1096,7 +1117,7 @@
+ 				jzmmc_stop_dma(host);
+ 			}
+ 			del_timer_sync(&host->request_timer);
+-			mmc_request_done(host->mmc, host->mrq);
++			jzmmc_request_done(host);
+ 			host->state = STATE_IDLE;
+ 		}
+ 		mmc_detect_change(host->mmc, 0);
+@@ -1190,7 +1211,7 @@
+ 					jzmmc_stop_dma(host);
+ 				}
+ 				del_timer_sync(&host->request_timer);
+-				mmc_request_done(host->mmc, host->mrq);
++				jzmmc_request_done(host);
+ 				host->state = STATE_IDLE;
+ 			}
+ 			mmc_detect_change(host->mmc, 0);
+@@ -1571,7 +1592,7 @@
+ 				jzmmc_stop_dma(host);
+ 			}
+ 			del_timer_sync(&host->request_timer);
+-			mmc_request_done(host->mmc, host->mrq);
++			jzmmc_request_done(host);
+ 			host->state = STATE_IDLE;
+ 		}
+ 		mmc_detect_change(host->mmc, 0);

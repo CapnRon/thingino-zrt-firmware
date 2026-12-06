@@ -1,9 +1,13 @@
 #!/bin/sh
 # F00storage -- mount the recording card and start rmr before rcS networking.
+# If no card is present (or it never mounts), the system must stay up and
+# record to RAM only, with a clear diagnostic trail.
 
 MNT=/mnt/mmcblk0p1
 CONF=/etc/raptor.conf
+RAMCONF=/var/run/rss/raptor-ram.conf
 LOG=/var/log/boot-timing.log
+CD_GPIO=61
 
 log() {
 	mkdir -p /var/log
@@ -11,14 +15,54 @@ log() {
 	echo "f00storage: $*" >> "$LOG"
 }
 
+# Visible failure line: console + log.
+fail() {
+	echo "f00storage: $*" >&2
+	log "$*"
+}
+
+cd_state() {
+	out=""
+	for d in /sys/bus/platform/devices/jzmmc_v1.2.*; do
+		[ -e "$d/present" ] || continue
+		out="$out $(basename "$d")=$(cat "$d/present" 2>/dev/null)"
+	done
+	printf '%s' "${out:-driver-not-loaded}"
+}
+
+mmc_state() {
+	out=""
+	for h in /sys/class/mmc_host/mmc*; do
+		[ -d "$h" ] || continue
+		card=$(ls "$h" 2>/dev/null | grep -E '^mmc[0-9]+:' | head -1)
+		out="$out $(basename "$h")=${card:-none}"
+	done
+	printf '%s' "${out# }"
+}
+
+blk_state() {
+	printf '%s' "$(ls /dev/mmcblk* 2>/dev/null | tr '\n' ' ')"
+}
+
+diag() {
+	log "diag: uptime=$(cut -d' ' -f1 /proc/uptime)s cd${CD_GPIO}=$(cd_state) mmc_hosts=[$(mmc_state)] block=[$(blk_state)]"
+	log "diag: mounts=[$(grep -E 'mmcblk|/mnt' /proc/mounts | tr '\n' ';')]"
+	log "diag: rmr=$(pidof rmr 2>/dev/null || echo stopped) shm=$(du -sk /dev/shm/raptor 2>/dev/null | cut -f1)KB"
+	dmesg | grep -iE 'mmc|jzmmc|sdio' | tail -6 | while read -r l; do
+		log "diag: kern: $l"
+	done
+}
+
 try_mount() {
 	for dev in /dev/mmcblk0p1 /dev/mmcblk1p1; do
 		[ -b "$dev" ] || continue
 		for fstype in exfat vfat; do
-			if mount -t "$fstype" -o rw,noatime "$dev" "$MNT" 2>/dev/null; then
+			if mount -t "$fstype" -o rw,noatime "$dev" "$MNT" 2>/tmp/.f00storage.mnt; then
 				log "mounted $dev ($fstype) at $MNT"
 				return 0
 			fi
+			err=$(cat /tmp/.f00storage.mnt 2>/dev/null | tr '\n' ' ')
+			log "mount $dev ($fstype) failed: ${err:-no error text}"
 		done
 	done
 	return 1
@@ -65,22 +109,44 @@ start() {
 		return 0
 	fi
 
+	# No card within the boot window: keep running on RAM only.  Say so
+	# loudly and keep a diagnostic snapshot so a missing card is never a
+	# silent condition.
+	if pidof rmr >/dev/null 2>&1; then
+		mode="rmr RAM running"
+	elif [ -f "$RAMCONF" ]; then
+		TZ=UTC start-stop-daemon -S -b -x /usr/bin/rmr -- -c "$RAMCONF" 2>/dev/null
+		mode="rmr RAM restarted"
+	else
+		mode="rmr not running"
+	fi
+	fail "SD CARD ABSENT: no /dev/mmcblk* mounted after 5s; cd${CD_GPIO}=$(cd_state) mmc=[$(mmc_state)] block=[$(blk_state)]; falling back to RAM-only ($mode). Migration watcher retries every 1s."
+	diag
+
 	# The card can be detected long after rcF (jzmmc/card init or a card
 	# inserted later). Watch for it and migrate the RAM MP4s then.
-	log "no SD card; migration watcher started"
 	(
 		k=0
+		last=""
 		while [ "$k" -lt 600 ]; do
 			if grep -q " $MNT " /proc/mounts; then
 				log "SD appeared; migrating RAM"
 				migrate
 				exit 0
 			fi
-			try_mount
+			try_mount && { log "SD mounted by watcher"; migrate; exit 0; }
+			state="cd${CD_GPIO}=$(cd_state) block=[$(blk_state)]"
+			if [ "$state" != "$last" ]; then
+				log "sdwatch: absent ($state), retry $k/600"
+				last="$state"
+			elif [ $((k % 30)) -eq 0 ]; then
+				log "sdwatch: still absent ($state), retry $k/600"
+			fi
 			sleep 1
 			k=$((k + 1))
 		done
-		log "SD never appeared"
+		fail "SD CARD NEVER APPEARED after 10 min; staying RAM-only. $( [ -d /dev/shm/raptor ] && echo 'RAM segments preserved.' )"
+		diag
 	) &
 }
 
