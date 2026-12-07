@@ -1,0 +1,22 @@
+#!/bin/sh
+# ZRT early pipeline: rvd + RAM rmr before jzmmc/modules/watchdog.
+CONF=/etc/raptor.conf
+RAMCONF=/var/run/rss/raptor-ram.conf
+RAMDIR=/dev/shm/raptor
+klog() { echo "f00aaraptor: $* $(awk "{print \$1}" /proc/uptime)" > /dev/kmsg; }
+case "$1" in
+	start)
+		if pidof rvd >/dev/null 2>&1 && pidof rmr >/dev/null 2>&1; then klog skip; exit 0; fi
+		klog start
+		/etc/init.d/F00raptor start
+		mkdir -p "$RAMDIR" /var/run/rss
+		cp "$CONF" "$RAMCONF"
+		sed -i "s|^[[:space:]]*#*[[:space:]]*storage_path[[:space:]]*=.*|storage_path = /dev/shm/raptor|" "$RAMCONF"
+		sed -i "/^\[recording\]/,/^\[webrtc\]/s|^[[:space:]]*#*[[:space:]]*max_storage_mb[[:space:]]*=.*|max_storage_mb = 8|" "$RAMCONF"
+		if pidof rmr >/dev/null 2>&1; then killall rmr 2>/dev/null; sleep 0.2; fi
+		TZ=UTC start-stop-daemon -S -b -x /usr/bin/rmr -- -c "$RAMCONF"
+		klog "rvd+rmr launched"
+		;;
+	stop) true ;;
+esac
+exit 0
