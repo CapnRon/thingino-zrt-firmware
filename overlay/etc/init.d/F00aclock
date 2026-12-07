@@ -1,0 +1,40 @@
+#!/bin/sh
+# F00aclock -- best-effort clock before the recorder starts.
+#
+# Sorts before F00record.  The last clock value persisted by clock-service in
+# the overlay (/overlay/etc/clock/last) is applied immediately, so segments are
+# written under a plausible date instead of 1970; clock-service later sets the
+# exact time (NTP) and clockfix moves whatever the first seconds wrote.  The
+# MCU path is attempted only when no last-known value exists.
+
+case "$1" in
+	start)
+		now=$(date +%s 2>/dev/null)
+		case "$now" in ''|*[!0-9]*) now=0 ;; esac
+		[ "$now" -ge 1577836800 ] && exit 0
+		last=$(cat /overlay/etc/clock/last 2>/dev/null)
+		case "$last" in ''|*[!0-9]*) last=0 ;; esac
+		src=""
+		if [ "$last" -ge 1577836800 ]; then
+			if date -s "@$last" >/dev/null 2>&1; then
+				src="last-known"
+			fi
+		fi
+		if [ -z "$src" ]; then
+			if command -v timeout >/dev/null 2>&1; then
+				timeout 1 /usr/bin/atbm-time -s -o 0 >/dev/null 2>&1
+			else
+				/usr/bin/atbm-time -s -o 0 >/dev/null 2>&1
+			fi
+			[ $? -eq 0 ] && src="mcu"
+		fi
+		if [ -n "$src" ]; then
+			echo "f00aclock: $src $(date -u '+%Y-%m-%dT%H:%M:%SZ')" > /dev/kmsg
+		else
+			echo "f00aclock: no early clock" > /dev/kmsg
+		fi
+		;;
+	stop|restart) true ;;
+	*) echo "Usage: $0 {start|stop|restart}" >&2; exit 1 ;;
+esac
+exit 0

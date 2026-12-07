@@ -40,6 +40,9 @@ printf '\r\n'
 printf '{"offset":%s,"tz_set":%s,"segments":[' "$OFFSET" "$TZ_SET"
 
 # One find, one sort, one awk: no per-file fork, no per-file stat.
+# rmr layout: raptor/<YYYY-MM-DD>/<HH>/<HH-MM-SS>.mp4 (the file name is the
+# segment start time).  The old parser read the hour as the date; undated
+# (1970-01-01) clips are repaired by clockfix after the MCU/NTP clock step.
 find /dev/shm/raptor /mnt/mmcblk0p1/raptor -type f -name '*.mp4' -exec stat -c '%n|%s' {} + 2>/dev/null |
 	LC_ALL=C sort |
 	awk -F '|' '
@@ -48,7 +51,7 @@ find /dev/shm/raptor /mnt/mmcblk0p1/raptor -type f -name '*.mp4' -exec stat -c '
 		file = $1
 		size = $2
 		n = split(file, p, "/")
-		day = p[n-1]
+		day = p[n-2]
 		name = p[n]
 		time = name
 		sub(/\.mp4$/, "", time)

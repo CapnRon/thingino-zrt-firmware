@@ -1,0 +1,53 @@
+#!/bin/sh
+# clockfix -- move clips recorded before the clock was set out of 1970-01-01.
+#
+# Called by clock-service after it steps the system clock.  Segments recorded
+# under raptor/1970-01-01/<HH>/<HH-MM-SS>.mp4 are shifted by the measured clock
+# delta into the corrected date/hour.  Only completed segments are touched
+# (files modified in the last minute are skipped, rmr may still append);
+# idempotent and never crosses a filesystem.
+
+LOG=/var/log/clock.log
+OLD=$(cat /run/clock.pre 2>/dev/null)
+NEW=$(cat /run/clock.new 2>/dev/null)
+[ -n "$OLD" ] && [ -n "$NEW" ] || exit 0
+case "$OLD$NEW" in *[!0-9]*) exit 0 ;; esac
+[ "$NEW" -gt "$OLD" ] || exit 0
+DELTA=$((NEW - OLD))
+[ "$DELTA" -gt 0 ] || exit 0
+
+log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "$LOG"; }
+log "start old=$OLD new=$NEW delta=$DELTA"
+NOW=$(date +%s)
+
+for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
+	[ -d "$root/1970-01-01" ] || continue
+	for f in "$root"/1970-01-01/*/*.mp4; do
+		[ -f "$f" ] || continue
+		mt=$(stat -c %Y "$f" 2>/dev/null) || continue
+		# rmr may still be writing the newest segment
+		[ $((NOW - mt)) -lt 60 ] && continue
+		base=${f##*/}
+		name=${base%.mp4}
+		case "$name" in
+			[0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+			*) continue ;;
+		esac
+		tc=$(printf '%s' "$name" | tr '-' ':')
+		t=$(date -u -d "1970-01-01 $tc" +%s 2>/dev/null) || continue
+		t2=$((t + DELTA))
+		d2=$(date -u -d "@$t2" +%Y-%m-%d) || continue
+		h2=$(date -u -d "@$t2" +%H) || continue
+		dest="$root/$d2/$h2"
+		mkdir -p "$dest" 2>/dev/null || continue
+		if mv -f "$f" "$dest/$base" 2>/dev/null; then
+			log "moved $f -> $dest/$base"
+		else
+			log "move failed $f"
+		fi
+	done
+	rmdir "$root"/1970-01-01/* 2>/dev/null
+	rmdir "$root/1970-01-01" 2>/dev/null
+done
+log "done"
+exit 0

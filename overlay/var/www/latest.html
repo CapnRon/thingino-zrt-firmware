@@ -49,7 +49,7 @@
 
     <div class="card mt-3">
       <div class="card-header d-flex justify-content-between align-items-center">
-        <span>Recordings today</span>
+        <span>Recordings</span>
         <span class="small text-secondary" id="timelineStatus">Loading timeline…</span>
       </div>
       <div class="card-body">
@@ -75,20 +75,35 @@
   const timeline = document.getElementById("timeline");
   const timelineStatus = document.getElementById("timelineStatus");
 
+  // Segments come from /x/timeline.cgi: {path, date:"YYYY-MM-DD", time:"HH-MM-SS", size}.
+  function startOf(seg) {
+    const s = Date.parse(seg.date + "T" + String(seg.time || "").replace(/-/g, ":") + "Z");
+    return Number.isFinite(s) ? s / 1000 : NaN;
+  }
+
+  async function loadSegments() {
+    const response = await fetch("/x/timeline.cgi", { cache: "no-store" });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const data = await response.json();
+    const offset = data.tz_set ? Number(data.offset || 0) : -new Date().getTimezoneOffset() * 60;
+    const segments = (data.segments || [])
+      .map((seg) => ({ ...seg, start: startOf(seg) }))
+      .filter((seg) => Number.isFinite(seg.start))
+      .sort((a, b) => a.start - b.start);
+    return { offset, segments };
+  }
+
   async function load() {
     status.textContent = "Selecting the latest completed segment…";
     try {
-      const response = await fetch("/x/latest-recording.cgi", { cache: "no-store" });
-      if (response.status === 401) {
-        window.location.href = "/login.html?next=" + encodeURIComponent("/preview.html");
-        return;
-      }
-      const data = await response.json();
-      if (!data.path) {
+      const { segments } = await loadSegments();
+      if (!segments.length) {
         status.textContent = "No completed recording is available yet.";
         return;
       }
-      await setVideo(data.path);
+      // The newest segment may still be written by rmr; prefer the previous one.
+      const pick = segments.length > 1 ? segments[segments.length - 2] : segments[0];
+      await setVideo(pick.path);
     } catch (error) {
       status.textContent = "Unable to load preview: " + error.message;
     }
@@ -98,11 +113,7 @@
 
   async function setVideo(path) {
     status.textContent = "Loading " + path.split("/").slice(-2).join("/") + "…";
-    const response = await fetch("/x/video.cgi?path=" + path, { cache: "no-store" });
-    if (response.status === 401) {
-      window.location.href = "/login.html?next=" + encodeURIComponent("/preview.html");
-      return;
-    }
+    const response = await fetch("/x/video.cgi?path=" + encodeURIComponent(path), { cache: "no-store" });
     if (!response.ok) {
       throw new Error("HTTP " + response.status);
     }
@@ -122,13 +133,7 @@
 
   async function loadTimeline() {
     try {
-      const response = await fetch("/x/recordings.cgi", { cache: "no-store" });
-      if (response.status === 401) {
-        window.location.href = "/login.html?next=" + encodeURIComponent("/preview.html");
-        return;
-      }
-      const data = await response.json();
-      const offset = data.tz_set ? Number(data.offset || 0) : -new Date().getTimezoneOffset() * 60;
+      const { offset, segments } = await loadSegments();
       timeline.innerHTML = "";
       for (let h = 0; h < 24; h += 2) {
         const tick = document.createElement("div");
@@ -137,13 +142,13 @@
         tick.textContent = String(h).padStart(2, "0");
         timeline.appendChild(tick);
       }
+      const day = segments.length
+        ? new Date((segments[segments.length - 1].start + offset) * 1000).toISOString().slice(0, 10)
+        : "";
       let count = 0;
-      (data.segments || []).forEach((seg) => {
-        const utc = Number(seg.utc);
-        if (!Number.isFinite(utc)) return;
-        const local = new Date((utc + offset) * 1000);
-        const localDay = local.toISOString().slice(0, 10);
-        if (data.day && localDay !== data.day) return;
+      for (const seg of segments) {
+        const local = new Date((seg.start + offset) * 1000);
+        if (day && local.toISOString().slice(0, 10) !== day) continue;
         const seconds = local.getUTCHours() * 3600 + local.getUTCMinutes() * 60 + local.getUTCSeconds();
         const label = [local.getUTCHours(), local.getUTCMinutes()].map((n) => String(n).padStart(2, "0")).join(":");
         const el = document.createElement("div");
@@ -154,15 +159,15 @@
         el.addEventListener("click", () => playPath(seg.path));
         timeline.appendChild(el);
         count += 1;
-      });
+      }
       const offsetLabel = offset === 0 ? "UTC" : (offset > 0 ? "+" : "") + (offset / 3600);
-      timelineStatus.textContent = count + " segments · " + data.day + " · " + offsetLabel;
+      timelineStatus.textContent = count + " segments" + (day ? " · " + day : "") + " · " + offsetLabel;
     } catch (error) {
       timelineStatus.textContent = "Unable to load timeline.";
     }
   }
 
-  refresh.addEventListener("click", load);
+  refresh.addEventListener("click", () => { load(); loadTimeline(); });
   video.addEventListener("error", () => {
     status.textContent = "Browser could not play this segment.";
   });

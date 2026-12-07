@@ -1,0 +1,46 @@
+#!/bin/sh
+# atbm-time -- read (or apply) the ATBM6461 MCU's SNTP clock.
+#
+#   atbm-time          print  mcu=YYYY-MM-DD HH:MM:SS  (UTC) for the MCU time
+#   atbm-time -s [-o N] set the SoC clock from the MCU (UTC minus N seconds)
+#
+# The MCU answers AT+SNTP_GET with "time:<epoch>  date:<string>"; the request
+# goes through the ATBM SDIO AT channel (atbm-at), not the bench UART.
+# Never blocks boot: one attempt, short timeout, non-zero exit on failure.
+
+OFFSET=0
+SET=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-s) SET=1 ;;
+		-o) OFFSET="${2:-0}"; shift ;;
+		*) break ;;
+	esac
+	shift
+done
+
+ATBM_AT=/usr/bin/atbm-at
+[ -x "$ATBM_AT" ] || exit 1
+
+REPLY=$("$ATBM_AT" "AT+SNTP_GET" 2>/dev/null)
+EPOCH=$(printf '%s\n' "$REPLY" | sed -n 's/.*time:\([0-9][0-9]*\).*/\1/p' | head -n 1)
+[ -n "$EPOCH" ] || exit 1
+
+# sanity: not before 2020-01-01, not in the future by more than a day
+[ "$EPOCH" -ge 1577836800 ] 2>/dev/null || exit 1
+NOW=$(date -u +%s 2>/dev/null) || NOW=0
+[ "$NOW" -gt 0 ] && [ "$EPOCH" -gt $((NOW + 86400)) ] && exit 1
+
+case "$OFFSET" in
+	''|*[!0-9-]*) OFFSET=0 ;;
+esac
+
+if [ "$SET" = 1 ]; then
+	UTC=$((EPOCH - OFFSET))
+	date -s "@$UTC" >/dev/null 2>&1 || exit 1
+	[ -x /sbin/hwclock ] && hwclock -w >/dev/null 2>&1
+	exit 0
+fi
+
+date -u -d "@$EPOCH" '+mcu=%Y-%m-%d %H:%M:%S' 2>/dev/null || exit 1
+exit 0
