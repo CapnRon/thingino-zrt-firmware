@@ -29,7 +29,7 @@ if [ -e /sys/module/tx_isp_t23 ]; then
 	echo "zrt-init: tx-isp built-in; skipping module insmod"
 else
 	ls -l /lib/modules/tx-isp-t23.ko 2>&1
-	insmod /lib/modules/tx-isp-t23.ko fast_start=1 sensor_session_reinit=0 preroll_frames=2 preroll_every=16 || \
+	insmod /lib/modules/tx-isp-t23.ko fast_start=1 sensor_session_reinit=0 || \
 		echo "zrt-init: tx-isp insmod failed rc=$?"
 fi
 # The sensor module and its IQ are also in the initramfs: bind the sensor
