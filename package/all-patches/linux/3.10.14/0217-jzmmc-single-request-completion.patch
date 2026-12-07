@@ -1,6 +1,6 @@
---- a/drivers/mmc/host/jzmmc_v12.c
-+++ b/drivers/mmc/host/jzmmc_v12.c
-@@ -382,6 +382,27 @@
+--- a/drivers/mmc/host/jzmmc_v12.c	2026-12-08 02:44:44.986156780 +0800
++++ b/drivers/mmc/host/jzmmc_v12.c	2026-12-08 02:44:44.985665868 +0800
+@@ -387,6 +387,27 @@
  	clear_msc_irq(host, IFLG_END_CMD_RES);
  }
  
@@ -28,7 +28,7 @@
  static void jzmmc_data_done(struct jzmmc_host *host)
  {
  	struct mmc_data *data = host->data;
-@@ -395,7 +416,7 @@
+@@ -400,7 +421,7 @@
  	}
  
  	del_timer_sync(&host->request_timer);
@@ -37,7 +37,7 @@
  }
  
  /*------------------------End functional functions-------------------------*/
-@@ -434,7 +455,7 @@
+@@ -439,7 +460,7 @@
  		if (!data) {
  			host->state = STATE_IDLE;
  			del_timer_sync(&host->request_timer);
@@ -46,7 +46,7 @@
  			break;
  		}
  		host->state = STATE_WAITING_DATA;
-@@ -494,7 +515,7 @@
+@@ -499,7 +520,7 @@
  		}
  		del_timer_sync(&host->request_timer);
  		host->state = STATE_IDLE;
@@ -55,7 +55,7 @@
  		break;
  	}
  
-@@ -551,7 +572,7 @@
+@@ -556,7 +577,7 @@
  			host->data->bytes_xfered = 0;
  			del_timer_sync(&host->request_timer);
  			host->state = STATE_IDLE;
@@ -64,7 +64,7 @@
  			goto out;
  		}
  		host->state = STATE_ERROR;
-@@ -902,7 +923,7 @@
+@@ -893,7 +914,7 @@
  		del_timer_sync(&host->request_timer);
  		if (!(host->pdata->pio_mode))
  			disable_pio_mode(host);
@@ -73,7 +73,7 @@
  	} else {
  
  		jzmmc_dma_start(host, data);
-@@ -944,13 +965,13 @@
+@@ -935,13 +956,13 @@
  		if (wait_cmd_response(host) < 0) {
  			cmd->error = -ETIMEDOUT;
  			del_timer_sync(&host->request_timer);
@@ -89,25 +89,16 @@
  		}
  	}
  }
-@@ -1080,7 +1101,7 @@
+@@ -1071,7 +1092,7 @@
  		}
  		host->cmd->error = -ENOMEDIUM;
  		host->state = STATE_IDLE;
 -		mmc_request_done(host->mmc, host->mrq);
 +		jzmmc_request_done(host);
  	}
+ }
  
- 	if(host->timeout_state == 1){
-@@ -1096,7 +1117,7 @@
- 				jzmmc_stop_dma(host);
- 			}
- 			del_timer_sync(&host->request_timer);
--			mmc_request_done(host->mmc, host->mrq);
-+			jzmmc_request_done(host);
- 			host->state = STATE_IDLE;
- 		}
- 		mmc_detect_change(host->mmc, 0);
-@@ -1190,7 +1211,7 @@
+@@ -1146,7 +1167,7 @@
  					jzmmc_stop_dma(host);
  				}
  				del_timer_sync(&host->request_timer);
@@ -116,12 +107,3 @@
  				host->state = STATE_IDLE;
  			}
  			mmc_detect_change(host->mmc, 0);
-@@ -1571,7 +1592,7 @@
- 				jzmmc_stop_dma(host);
- 			}
- 			del_timer_sync(&host->request_timer);
--			mmc_request_done(host->mmc, host->mrq);
-+			jzmmc_request_done(host);
- 			host->state = STATE_IDLE;
- 		}
- 		mmc_detect_change(host->mmc, 0);
