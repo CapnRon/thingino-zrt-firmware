@@ -89,5 +89,7 @@ log "done source=$source old=$old new=$new sync_up=$sync_up"
 
 if [ "$new" -gt "$old" ] && [ "$new" -ge 1577836800 ]; then
 	[ -x /usr/bin/clockfix ] && /usr/bin/clockfix &
+	# second pass: the first run skips segments younger than 60 s
+	( sleep 120; /usr/bin/clockfix ) &
 fi
 exit 0
