@@ -143,7 +143,7 @@
  	if (IS_ERR(t)) {
  		printk(KERN_ERR "t23: fast_start: kthread failed (%ld)\n", PTR_ERR(t));
 --- a/driver/t23/tx_isp_t23_core.c	2026-12-08 03:53:45.663587072 +0800
-+++ b/driver/t23/tx_isp_t23_core.c	2026-12-08 03:54:42.376211337 +0800
++++ b/driver/t23/tx_isp_t23_core.c	2026-12-08 04:03:17.253707152 +0800
 @@ -1144,6 +1144,14 @@
  /* openimp #1173: vendor frame path data, own section (the default path's .bss layout stays) */
  #define T23VFP __attribute__((section(".t23vfp")))
@@ -159,22 +159,23 @@
  static struct file_operations t23_proc_fops[2] T23C3;      /* filled in t23_proc_more_create */
  static void *t23_proc_sd[2] T23C3;                          /* CSI, FS subdev (proc data) */
  static struct proc_dir_entry *t23_proc_pe[2] T23C3;
-@@ -23228,6 +23236,21 @@
+@@ -23228,6 +23236,22 @@
      words[TX_ISP_FRAME_WORD_SEQUENCE] =
          regtrace_framechan_dq_sequence[channel]++;
  
-+    if (channel == 0 && !t23_fs_snap_injected && t23_fs_snap_buf &&
-+        slot >= 0 && done.length == t23_fs_snap_size && done.userptr) {
++    if (channel == 0 && !t23_fs_snap_injected && t23_fs_snap_buf && slot >= 0) {
++        uint32_t fb_len = words[TX_ISP_FRAME_WORD_LENGTH];
++        uint32_t fb_addr = words[TX_ISP_FRAME_WORD_DMA];
 +        uint32_t rbase = TX_ISP_READ_ONCE(tx_isp_rmem_window.base);
 +        uint32_t rsize = TX_ISP_READ_ONCE(tx_isp_rmem_window.size);
 +
-+        if (done.userptr >= rbase &&
-+            (uint64_t)done.userptr + t23_fs_snap_size <= (uint64_t)rbase + rsize) {
-+            memcpy((void *)((unsigned long)done.userptr | 0xA0000000UL),
++        if (fb_len == t23_fs_snap_size && fb_addr >= rbase &&
++            (uint64_t)fb_addr + t23_fs_snap_size <= (uint64_t)rbase + rsize) {
++            memcpy((void *)((unsigned long)fb_addr | 0xA0000000UL),
 +                   t23_fs_snap_buf, t23_fs_snap_size);
 +            t23_fs_snap_injected = 1;
-+            printk(KERN_NOTICE "t23: fast_start: injected the frozen snapshot into the first ch0 DQBUF (0x%08x)\n",
-+                   done.userptr);
++            printk(KERN_NOTICE "t23: fast_start: injected the frozen snapshot into the first ch0 DQBUF (0x%08x len 0x%x)\n",
++                   fb_addr, fb_len);
 +        }
 +    }
 +
