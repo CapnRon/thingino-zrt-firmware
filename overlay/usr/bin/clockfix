@@ -30,6 +30,10 @@ for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
 		[ $((NOW - mt)) -lt 60 ] && continue
 		base=${f##*/}
 		name=${base%.mp4}
+		suffix=""
+		case "$name" in
+			*.*) suffix=".${name##*.}"; name=${name%.*} ;;
+		esac
 		case "$name" in
 			[0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
 			*) continue ;;
@@ -39,10 +43,13 @@ for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
 		t2=$((t + DELTA))
 		d2=$(date -u -d "@$t2" +%Y-%m-%d) || continue
 		h2=$(date -u -d "@$t2" +%H) || continue
+		m2=$(date -u -d "@$t2" +%M) || continue
+		s2=$(date -u -d "@$t2" +%S) || continue
+		newbase="$h2-$m2-$s2$suffix.mp4"
 		dest="$root/$d2/$h2"
 		mkdir -p "$dest" 2>/dev/null || continue
-		if mv -f "$f" "$dest/$base" 2>/dev/null; then
-			log "moved $f -> $dest/$base"
+		if mv -f "$f" "$dest/$newbase" 2>/dev/null; then
+			log "moved $f -> $dest/$newbase"
 		else
 			log "move failed $f"
 		fi

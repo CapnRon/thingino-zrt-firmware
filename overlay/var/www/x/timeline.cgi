@@ -55,6 +55,7 @@ find /dev/shm/raptor /mnt/mmcblk0p1/raptor -type f -name '*.mp4' -exec stat -c '
 		name = p[n]
 		time = name
 		sub(/\.mp4$/, "", time)
+		sub(/\.[0-9]+$/, "", time)
 		if (day !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) next
 		if (day == "1970-01-01") next
 		if (time !~ /^[0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) next
