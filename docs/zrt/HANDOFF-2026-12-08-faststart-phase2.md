@@ -232,3 +232,51 @@ at the snapshot, without growing the memory footprint (ATBM bug).
     ISP copies; ruled out for this memory budget.
 - Remaining beyond the acceptance: a fully on-camera segment that begins with the
   frozen frame (needs the vendor/remote DQBUF or a QBUF path in rvd/openimp).
+
+## 2026-12-08 — MCU time + recording timeline implementation
+
+Implemented (commits 90fda294f, 61353bd86, 2ea241ddd, 0ab03797d):
+- overlay/usr/bin/atbm-time: MCU SNTP helper (atbm-at AT+SNTP_GET parse; -s sets
+  the SoC clock). NOTE: the atbm-at wrapper prints only "fw_at … ret=0" and does
+  not return the AT payload, so the MCU time is NOT reachable from the SoC on
+  this board (no second ttyS, no /dev/rtc, no SNTP reply in dmesg). The helper
+  fails cleanly; kept for future transports.
+- overlay/etc/init.d/F00aclock: before F00record, sets the clock from the
+  persistent last-known value (/overlay/etc/clock/last) or the MCU helper, so
+  the first segments get a real date on wakes/reboots.
+- overlay/usr/bin/clockfix: after the clock step, moves raptor/1970-01-01
+  segments (all roots) into the corrected date/hour and renames them to the
+  corrected HH-MM-SS (handles rmr continuation suffixes .1/.2/.3; skips files
+  younger than 60 s; idempotent).
+- overlay/etc/init.d/S49ntpd: the one-shot `ntpd -q` now touches /run/sync_success
+  (previously only the daemon callback did, so clock-service waited forever).
+- overlay/usr/bin/clock-service: runs clockfix whenever the resulting clock is
+  valid (>=2020), not only when a source label was found; adds a second pass
+  120 s later for segments skipped by the 60 s guard.
+- overlay/var/www/x/timeline.cgi: parses rmr's DATE/HH/HH-MM-SS layout (was
+  reading the hour as the date), accepts continuation suffixes.
+- overlay/var/www/x/video.cgi: serves clips under the raptor roots, 200/206 with
+  Range support, path validation; public GET like timeline.cgi.
+- overlay/var/www/latest.html: rewritten to use /x/timeline.cgi (the missing
+  latest-recording.cgi/recordings.cgi are gone), picks the previous (completed)
+  segment, builds the day timeline.
+
+Validated live on image b451542f (overlay-deployed helpers):
+- clock-service: sync_success created, clockfix "done", /overlay/etc/clock/last
+  written; every 1970 clip moved and renamed (e.g. 00-00-11.5 ->
+  2026-12-07/23/23-33-55.5.mp4); no 1970 files left after the pass.
+- timeline.cgi: 360 segments with real dates; /timeline.html and /latest.html
+  200; video.cgi full 200 (byte size == JSON size) and Range 206; the served
+  clip decodes h264 1920x1080.
+- RTSP /ch0 1920x1080@24 and rmr continuous recording held.
+
+Known residues / next:
+- Legacy fragments moved by the pre-rename clockfix (b451542f) still carry their
+  old 00-00-* names under the correct hour dirs; they show at 00:xx in the
+  timeline. New moves are renamed correctly.
+- The bench's post-flash cold boot keeps hitting the ATBM cfg80211 workqueue
+  panic (epc 8005715c/ra 80051500, "Fatal exception in interrupt"), so the
+  final image 11d6db92 could not yet be re-validated through a second reboot
+  (last-known path). The code paths were validated on the previous boot; retry
+  when the bench boots cleanly.
+- Final image 11d6db92 (checkpoint 2026-12-08-clock-timeline4), preflight OK.
