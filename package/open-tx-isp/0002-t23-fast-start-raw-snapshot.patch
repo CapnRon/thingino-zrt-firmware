@@ -1,0 +1,82 @@
+--- a/driver/t23/tx_isp_t23_fast_start.inc	2026-12-07 17:52:01.026446746 +0800
++++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-07 18:07:45.072305831 +0800
+@@ -56,6 +56,40 @@
+ MODULE_PARM_DESC(fs_ncu_size, "fast_start: size of the kernel NCU (MDNS) buffer at the rmem head");
+ 
+ /*
++ * ZRT raw first-frame snapshot: keep the earliest primed NV12 frame in rmem so a
++ * late encoder (or the host) can persist/transcode it after boot.  One frame,
++ * taken when the first primed buffer completes; /proc/tx_isp_snapshot streams it.
++ */
++#define T23_FS_PHYS(x)		((void *)((unsigned long)(x) | 0x80000000UL))
++static void *t23_fs_snap_buf;	/* kernel-owned frozen copy (vmalloc) */
++static uint t23_fs_snap_paddr;	/* source paddr of the frozen frame */
++module_param_named(fs_snap_paddr, t23_fs_snap_paddr, uint, 0444);
++MODULE_PARM_DESC(fs_snap_paddr, "fast_start: physical address of the raw first-frame snapshot (0 = none)");
++static uint t23_fs_snap_size;
++module_param_named(fs_snap_size, t23_fs_snap_size, uint, 0444);
++static uint t23_fs_snap_ms;
++module_param_named(fs_snap_ms, t23_fs_snap_ms, uint, 0444);
++static struct proc_dir_entry *t23_fs_snap_proc;
++
++static ssize_t t23_fs_snap_read(struct file *file, char __user *buf, size_t n, loff_t *ppos)
++{
++	uint size = t23_fs_snap_size;
++
++	if (!t23_fs_snap_buf || !size || *ppos < 0 || *ppos >= size)
++		return 0;
++	if (n > size - *ppos)
++		n = size - *ppos;
++	if (copy_to_user(buf, (char *)t23_fs_snap_buf + *ppos, n))
++		return -EFAULT;
++	*ppos += n;
++	return n;
++}
++static const struct file_operations t23_fs_snap_fops = {
++	.owner = THIS_MODULE,
++	.read = t23_fs_snap_read,
++};
++
++/*
+  * vendor globals of the Zeratul lib; channels 1/2 are never primed here (ZRT_BSC1/2_ENABLE 0).  Not static:
+  * kept as real objects like the vendor's (the oracle reads them; static zero constants would be folded).
+  */
+@@ -400,9 +434,27 @@
+ 		/* first done frame of the primed queue (frame_chan_event counts +0x224) */
+ 		while (!FC32(chan, 0x224) && !kthread_should_stop() && time_before(jiffies, t0 + 15 * HZ))
+ 			msleep(1);
+-		if (FC32(chan, 0x224))
++		if (FC32(chan, 0x224)) {
+ 			printk(KERN_NOTICE "t23: fast_start: first ch0 frame %u ms after load\n",
+ 			       jiffies_to_msecs(jiffies - t0));
++			/* ZRT: freeze the earliest frame in kernel memory (the rmem window
++			 * after the primed pool is reused by the application allocator) */
++			if (!t23_fs_snap_buf) {
++				void *snap = vmalloc(size);
++
++				if (snap) {
++					memcpy(snap, T23_FS_PHYS(addr), size);
++					t23_fs_snap_buf = snap;
++					t23_fs_snap_paddr = addr;
++					t23_fs_snap_size = size;
++					t23_fs_snap_ms = jiffies_to_msecs(jiffies - t0);
++					printk(KERN_NOTICE "t23: fast_start: raw snapshot %u bytes (src 0x%08x) at %u ms after load\n",
++					       size, addr, t23_fs_snap_ms);
++				} else {
++					printk(KERN_ERR "t23: fast_start: vmalloc(%u) failed for the raw snapshot\n", size);
++				}
++			}
++		}
+ 	}
+ done:
+ 	complete_all(&t23_fs_done);
+@@ -416,6 +468,9 @@
+ {
+ 	struct task_struct *t;
+ 
++	if (!t23_fs_snap_proc)
++		t23_fs_snap_proc = proc_create_data("tx_isp_snapshot", 0444, NULL,
++						    &t23_fs_snap_fops, NULL);
+ 	t = kthread_run(t23_fs_thread, NULL, "t23_fast_start");
+ 	if (IS_ERR(t)) {
+ 		printk(KERN_ERR "t23: fast_start: kthread failed (%ld)\n", PTR_ERR(t));
