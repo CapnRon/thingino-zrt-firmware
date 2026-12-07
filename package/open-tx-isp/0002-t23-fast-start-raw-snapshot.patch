@@ -143,8 +143,8 @@
  	if (IS_ERR(t)) {
  		printk(KERN_ERR "t23: fast_start: kthread failed (%ld)\n", PTR_ERR(t));
 --- a/driver/t23/tx_isp_t23_core.c	2026-12-08 03:53:45.663587072 +0800
-+++ b/driver/t23/tx_isp_t23_core.c	2026-12-08 04:03:17.253707152 +0800
-@@ -1144,6 +1144,14 @@
++++ b/driver/t23/tx_isp_t23_core.c	2026-12-08 04:13:06.506737894 +0800
+@@ -1144,6 +1144,15 @@
  /* openimp #1173: vendor frame path data, own section (the default path's .bss layout stays) */
  #define T23VFP __attribute__((section(".t23vfp")))
  static uint32_t lastaddr[3] T23VFP;	/* last written address per channel (frame_chan_event) */
@@ -156,10 +156,11 @@
 +static uint t23_fs_snap_size;
 +static uint t23_fs_snap_ms;
 +static int t23_fs_snap_injected;
++static int t23_fs_snap_checked;
  static struct file_operations t23_proc_fops[2] T23C3;      /* filled in t23_proc_more_create */
  static void *t23_proc_sd[2] T23C3;                          /* CSI, FS subdev (proc data) */
  static struct proc_dir_entry *t23_proc_pe[2] T23C3;
-@@ -23228,6 +23236,22 @@
+@@ -23228,6 +23237,26 @@
      words[TX_ISP_FRAME_WORD_SEQUENCE] =
          regtrace_framechan_dq_sequence[channel]++;
  
@@ -169,13 +170,17 @@
 +        uint32_t rbase = TX_ISP_READ_ONCE(tx_isp_rmem_window.base);
 +        uint32_t rsize = TX_ISP_READ_ONCE(tx_isp_rmem_window.size);
 +
-+        if (fb_len == t23_fs_snap_size && fb_addr >= rbase &&
++        if (fb_len >= t23_fs_snap_size && fb_addr >= rbase &&
 +            (uint64_t)fb_addr + t23_fs_snap_size <= (uint64_t)rbase + rsize) {
 +            memcpy((void *)((unsigned long)fb_addr | 0xA0000000UL),
 +                   t23_fs_snap_buf, t23_fs_snap_size);
 +            t23_fs_snap_injected = 1;
 +            printk(KERN_NOTICE "t23: fast_start: injected the frozen snapshot into the first ch0 DQBUF (0x%08x len 0x%x)\n",
 +                   fb_addr, fb_len);
++        } else if (!t23_fs_snap_checked) {
++            t23_fs_snap_checked = 1;
++            printk(KERN_NOTICE "t23: fast_start: snapshot inject skipped len=0x%x addr=0x%08x snap=0x%x rmem=0x%08x+0x%x ch=%d slot=%d\n",
++                   fb_len, fb_addr, t23_fs_snap_size, rbase, rsize, channel, slot);
 +        }
 +    }
 +
