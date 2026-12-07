@@ -1,6 +1,6 @@
 --- a/driver/t23/tx_isp_t23_fast_start.inc	2026-12-07 17:52:01.026446746 +0800
-+++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-07 18:07:45.072305831 +0800
-@@ -56,6 +56,40 @@
++++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-08 02:22:22.466961393 +0800
+@@ -56,6 +56,69 @@
  MODULE_PARM_DESC(fs_ncu_size, "fast_start: size of the kernel NCU (MDNS) buffer at the rmem head");
  
  /*
@@ -17,7 +17,36 @@
 +module_param_named(fs_snap_size, t23_fs_snap_size, uint, 0444);
 +static uint t23_fs_snap_ms;
 +module_param_named(fs_snap_ms, t23_fs_snap_ms, uint, 0444);
++static int t23_fs_preroll_frames = 3;
++module_param_named(preroll_frames, t23_fs_preroll_frames, int, 0444);
++MODULE_PARM_DESC(preroll_frames, "fast_start: pre-roll frames (1..8), default 3");
++static int t23_fs_preroll_every = 8;
++module_param_named(preroll_every, t23_fs_preroll_every, int, 0444);
++MODULE_PARM_DESC(preroll_every, "fast_start: copy every Nth completed frame for the pre-roll, default 8");
++static uint t23_fs_preroll_count;
++module_param_named(preroll_count, t23_fs_preroll_count, uint, 0444);
++static uint t23_fs_preroll_ms;
++module_param_named(preroll_ms, t23_fs_preroll_ms, uint, 0444);
 +static struct proc_dir_entry *t23_fs_snap_proc;
++static struct proc_dir_entry *t23_fs_preroll_proc;
++
++static ssize_t t23_fs_preroll_read(struct file *file, char __user *buf, size_t n, loff_t *ppos)
++{
++	uint total = t23_fs_snap_size * t23_fs_preroll_count;
++
++	if (!t23_fs_snap_buf || !total || *ppos < 0 || *ppos >= total)
++		return 0;
++	if (n > total - *ppos)
++		n = total - *ppos;
++	if (copy_to_user(buf, (char *)t23_fs_snap_buf + *ppos, n))
++		return -EFAULT;
++	*ppos += n;
++	return n;
++}
++static const struct file_operations t23_fs_preroll_fops = {
++	.owner = THIS_MODULE,
++	.read = t23_fs_preroll_read,
++};
 +
 +static ssize_t t23_fs_snap_read(struct file *file, char __user *buf, size_t n, loff_t *ppos)
 +{
@@ -41,7 +70,7 @@
   * vendor globals of the Zeratul lib; channels 1/2 are never primed here (ZRT_BSC1/2_ENABLE 0).  Not static:
   * kept as real objects like the vendor's (the oracle reads them; static zero constants would be folded).
   */
-@@ -400,9 +434,27 @@
+@@ -400,9 +463,54 @@
  		/* first done frame of the primed queue (frame_chan_event counts +0x224) */
  		while (!FC32(chan, 0x224) && !kthread_should_stop() && time_before(jiffies, t0 + 15 * HZ))
  			msleep(1);
@@ -49,34 +78,64 @@
 +		if (FC32(chan, 0x224)) {
  			printk(KERN_NOTICE "t23: fast_start: first ch0 frame %u ms after load\n",
  			       jiffies_to_msecs(jiffies - t0));
-+			/* ZRT: freeze the earliest frame in kernel memory (the rmem window
-+			 * after the primed pool is reused by the application allocator) */
++			/* ZRT: freeze the earliest frames in kernel memory (the rmem window
++			 * after the primed pool is reused by the application allocator).
++			 * Frame 0 at the first done, then every Nth frame for the pre-roll. */
 +			if (!t23_fs_snap_buf) {
-+				void *snap = vmalloc(size);
++				int slots = t23_fs_preroll_frames;
++				int every = t23_fs_preroll_every;
++				void *snap;
 +
++				if (slots < 1) slots = 1;
++				if (slots > 8) slots = 8;
++				if (every < 1) every = 1;
++				snap = vmalloc((size_t)size * slots);
 +				if (snap) {
++					uint copied = 1, last = FC32(chan, 0x224);
++					uint nrv = frame_channel_nrvbs ? (uint)frame_channel_nrvbs : 1;
++
 +					memcpy(snap, T23_FS_PHYS(addr), size);
++					while (copied < (uint)slots && !kthread_should_stop() &&
++					       time_before(jiffies, t0 + 3 * HZ)) {
++						uint d = FC32(chan, 0x224);
++
++						if (d - last >= (uint)every) {
++							uint idx = (d - 1) % nrv;
++
++							memcpy((char *)snap + (size_t)copied * size,
++							       T23_FS_PHYS(addr + idx * size), size);
++							last = d;
++							copied++;
++						}
++						msleep(1);
++					}
 +					t23_fs_snap_buf = snap;
 +					t23_fs_snap_paddr = addr;
 +					t23_fs_snap_size = size;
 +					t23_fs_snap_ms = jiffies_to_msecs(jiffies - t0);
-+					printk(KERN_NOTICE "t23: fast_start: raw snapshot %u bytes (src 0x%08x) at %u ms after load\n",
-+					       size, addr, t23_fs_snap_ms);
++					t23_fs_preroll_count = copied;
++					t23_fs_preroll_ms = t23_fs_snap_ms;
++					printk(KERN_NOTICE "t23: fast_start: pre-roll %u/%d frames (every %d, src 0x%08x) at %u ms after load\n",
++					       copied, slots, every, addr, t23_fs_snap_ms);
 +				} else {
-+					printk(KERN_ERR "t23: fast_start: vmalloc(%u) failed for the raw snapshot\n", size);
++					printk(KERN_ERR "t23: fast_start: vmalloc(%u) failed for the pre-roll\n",
++					       (uint)((size_t)size * slots));
 +				}
 +			}
 +		}
  	}
  done:
  	complete_all(&t23_fs_done);
-@@ -416,6 +468,9 @@
+@@ -416,6 +524,12 @@
  {
  	struct task_struct *t;
  
 +	if (!t23_fs_snap_proc)
 +		t23_fs_snap_proc = proc_create_data("tx_isp_snapshot", 0444, NULL,
 +						    &t23_fs_snap_fops, NULL);
++	if (!t23_fs_preroll_proc)
++		t23_fs_preroll_proc = proc_create_data("tx_isp_preroll", 0444, NULL,
++						       &t23_fs_preroll_fops, NULL);
  	t = kthread_run(t23_fs_thread, NULL, "t23_fast_start");
  	if (IS_ERR(t)) {
  		printk(KERN_ERR "t23: fast_start: kthread failed (%ld)\n", PTR_ERR(t));
