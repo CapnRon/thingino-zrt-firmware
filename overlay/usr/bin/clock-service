@@ -87,7 +87,7 @@ mkdir -p /overlay/etc/clock
 echo "$new" > "$LAST" 2>/dev/null || true
 log "done source=$source old=$old new=$new sync_up=$sync_up"
 
-if [ "$source" != "unavailable" ] && [ "$new" -gt "$old" ]; then
+if [ "$new" -gt "$old" ] && [ "$new" -ge 1577836800 ]; then
 	[ -x /usr/bin/clockfix ] && /usr/bin/clockfix &
 fi
 exit 0

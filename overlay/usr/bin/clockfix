@@ -8,7 +8,8 @@
 # idempotent and never crosses a filesystem.
 
 LOG=/var/log/clock.log
-OLD=$(cat /run/clock.pre 2>/dev/null)
+OLD=$(cat /run/clock.old 2>/dev/null)
+[ -n "$OLD" ] || OLD=$(cat /run/clock.pre 2>/dev/null)
 NEW=$(cat /run/clock.new 2>/dev/null)
 [ -n "$OLD" ] && [ -n "$NEW" ] || exit 0
 case "$OLD$NEW" in *[!0-9]*) exit 0 ;; esac
