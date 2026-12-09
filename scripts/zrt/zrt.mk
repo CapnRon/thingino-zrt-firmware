@@ -69,8 +69,11 @@ $(ZRT_ROOTFS): $(ZRT_IMAGES)/rootfs.cpio
 # The system squashfs holds the full target (all userspace, including the
 # pieces pruned from the initramfs). Mounted read-only and overlaid with data.
 $(ZRT_SYSTEM): $(ZRT_IMAGES)/rootfs.cpio
+	# Always re-finalize: overlay and package finalize hooks must be current
+	# before the squashfs is packed (the target is not rebuilt otherwise).
+	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) target-finalize)
 	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) host-squashfs)
-	@if grep -q "^BR2_PACKAGE_THINGINO_WEBUI_PARANOID=y" $(BR2_CONFIG) 2>/dev/null; then \
+	@if grep -q "^BR2_PACKAGE_THINGINO_WEBUI_PARANOID=y" $(OUTPUT_DIR)/.config 2>/dev/null; then \
 		python3 $(BR2_EXTERNAL)/package/thingino-webui/scripts/apply_paranoid_mode.py $(OUTPUT_DIR)/target/var/www; \
 	fi
 	@MKSQ=$$(for p in $(OUTPUT_DIR)/per-package/host-squashfs/host/bin/mksquashfs $(HOST_DIR)/bin/mksquashfs; do \
