@@ -22,14 +22,20 @@ log "start old=$OLD new=$NEW delta=$DELTA"
 NOW=$(date +%s)
 
 for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
-	[ -d "$root/1970-01-01" ] || continue
-	for f in "$root"/1970-01-01/*/*.mp4; do
+	[ -d "$root" ] || continue
+	for f in "$root"/*/*/*.mp4; do
 		[ -f "$f" ] || continue
 		mt=$(stat -c %Y "$f" 2>/dev/null) || continue
 		# rmr may still be writing the newest segment
 		[ $((NOW - mt)) -lt 60 ] && continue
 		base=${f##*/}
 		name=${base%.mp4}
+		hh=$(basename "$(dirname "$f")")
+		day=$(basename "$(dirname "$(dirname "$f")")")
+		case "$day" in
+			[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+			*) continue ;;
+		esac
 		suffix=""
 		case "$name" in
 			*.*) suffix=".${name##*.}"; name=${name%.*} ;;
@@ -39,7 +45,14 @@ for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
 			*) continue ;;
 		esac
 		tc=$(printf '%s' "$name" | tr '-' ':')
-		t=$(date -u -d "1970-01-01 $tc" +%s 2>/dev/null) || continue
+		if [ "$day" = "1970-01-01" ]; then
+			t=$(date -u -d "1970-01-01 $tc" +%s 2>/dev/null) || continue
+		else
+			t=$(date -u -d "$day $tc" +%s 2>/dev/null) || continue
+			# only clips recorded under the pre-step (last-known) clock:
+			# their named time sits next to OLD; older real recordings do not
+			[ $((t - OLD)) -le 300 ] && [ $((OLD - t)) -le 300 ] || continue
+		fi
 		t2=$((t + DELTA))
 		d2=$(date -u -d "@$t2" +%Y-%m-%d) || continue
 		h2=$(date -u -d "@$t2" +%H) || continue
