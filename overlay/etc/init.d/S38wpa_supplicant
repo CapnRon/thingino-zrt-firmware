@@ -302,6 +302,12 @@ start() {
 						ip route add default via $gateway dev $IFACE 2>/dev/null || true
 						echo "nameserver $gateway" > /tmp/resolv.conf
 						sed -i 's/iface wlan0 inet dhcp/iface wlan0 inet manual/' /etc/network/interfaces.d/wlan0
+						# Keep the ATBM STA out of power save: it wrecks
+						# throughput/latency for RTSP, playback and downloads.
+						iwconfig $IFACE power off 2>/dev/null || true
+						if command -v atbm-at >/dev/null 2>&1; then
+							atbm-at "AT+MODEM_SLEEP 0" >/dev/null 2>&1 || true
+						fi
 					else
 						echo "WARNING: Could not get IP from MCU DHCP"
 						ip link show $IFACE
