@@ -18,13 +18,9 @@ start() {
 		# Wait for the MCU's SDIO card to enumerate before insmod; loading
 		# earlier makes atbm_core_probe() race the MCU and its /dev/atbm_ioctl
 		# open then fails (EPERM), leaving the MCU WDT armed (~15 s reset).
-		i=0
-		while [ "$i" -lt 40 ]; do
-			ls /sys/class/mmc_host/mmc1/ 2>/dev/null | grep -q '^mmc1:' && break
-			/usr/sbin/mmc 1 >/dev/null 2>&1 || true
-			i=$((i + 1))
-			sleep 0.1
-		done
+		# Load immediately after SDIO pinmux. Waiting for mmc1 to appear
+		# first made mmc core probe unpowered card and flood -22 errors;
+		# early insmod powers/enumerates card at ~2.76 s.
 		echo "ATBM6461: setting SDIO pinmux (PB8-PB14)"
 		/sbin/mmc_gpio 2>/dev/null || true
 		echo "ATBM6461: loading module"
