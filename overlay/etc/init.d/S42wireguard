@@ -1,0 +1,3 @@
+#!/bin/sh
+# disabled for ZRT testing: WireGuard is not used
+exit 0

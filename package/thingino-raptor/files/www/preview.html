@@ -6,12 +6,9 @@
   <title>thingino · Raptor WebRTC preview</title>
   <script src="/a/theme-init.js"></script>
   <link rel="icon" type="image/svg+xml" href="/a/favicon.svg">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/css/bootstrap.min.css"
-    integrity="sha384-sRIl4kxILFvY47J16cr9ZwB07vP4J8+LH7qKQnuqkuIAvNWLzeN8tE5YBujZqJLB" crossorigin="anonymous">
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.13.1/font/bootstrap-icons.min.css">
+  <link rel="stylesheet" href="/a/vendor/montserrat.css">
+  <link rel="stylesheet" href="/a/vendor/bootstrap.min.css">
+  <link rel="stylesheet" href="/a/vendor/bootstrap-icons.min.css">
   <link rel="stylesheet" href="/a/main.css">
   <style>
     .raptor-video-wrap {
@@ -32,6 +29,18 @@
       font-size: 0.875rem;
       color: var(--bs-secondary-color);
     }
+    .timeline-toolbar { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; }
+    #timeline-shell { position: relative; }
+    .timeline-day { position: relative; height: 84px; margin-top: .75rem; background: #111820; border: 1px solid #2a3642; border-radius: .5rem; overflow: hidden; }
+    .timeline-tick { position: absolute; top: 0; bottom: 0; border-left: 1px solid #26313c; color: #8fa3b5; font-size: .7rem; padding-left: .25rem; pointer-events: none; }
+    .timeline-segment { position: absolute; top: 28px; height: 38px; min-width: 3px; background: #2f81f7; border: 1px solid #62a4ff; border-radius: 3px; cursor: pointer; opacity: .9; }
+    .timeline-segment:hover, .timeline-segment.active { background: #f0a020; border-color: #ffd479; opacity: 1; }
+    .timeline-segment.live { background: #3fb950; border-color: #7ee787; }
+    .timeline-ruler-label { position: absolute; bottom: 3px; color: #8fa3b5; font-size: .68rem; }
+    .timeline-empty { position: absolute; inset: 0; display: grid; place-items: center; color: #8fa3b5; font-size: .9rem; }
+    .timeline-playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #f0a020; display: none; pointer-events: none; z-index: 2; }
+    #player { background: #000; width: 100%; max-height: 75vh; }
+    .recording-meta { font-variant-numeric: tabular-nums; }
   </style>
 </head>
 
@@ -80,22 +89,73 @@
           <div class="raptor-hint mt-2" id="webrtc-status"></div>
         </div>
       </div>
-      <div class="preview-endpoints text-center" id="preview-endpoints">
-        <small>Direct endpoints. Click a link to copy its URL to clipboard.</small>
-        <div class="dropdown d-lg-none mt-2" id="preview-endpoint-dropdown">
-          <button class="btn btn-outline-secondary btn-sm dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">
-            <i class="bi bi-link-45deg"></i> Endpoints
-          </button>
-          <ul class="dropdown-menu" id="preview-endpoint-dropdown-menu"></ul>
+
+    </section>
+
+    <section class="mt-4">
+      <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+        <div>
+          <h2 class="h4 mb-1">Recordings</h2>
+          <p class="text-secondary mb-0">Local timeline from the rolling SD card archive.</p>
         </div>
-        <div class="preview-endpoint-list mx-4 d-none d-lg-inline-flex" id="preview-endpoint-list"></div>
+        <div class="timeline-toolbar">
+          <div>
+            <label class="form-label small mb-1" for="timelineDate">Day</label>
+            <input class="form-control form-control-sm" type="date" id="timelineDate">
+          </div>
+          <div>
+            <label class="form-label small mb-1" for="timelineTz">Timezone</label>
+            <select class="form-select form-select-sm" id="timelineTz"></select>
+          </div>
+          <button class="btn btn-outline-secondary btn-sm" id="timelineRefresh" type="button">
+            <i class="bi bi-arrow-clockwise me-1"></i>Refresh
+          </button>
+          <div class="btn-group" role="group" aria-label="Timeline zoom">
+            <button class="btn btn-outline-secondary btn-sm" id="timelineZoomOut" type="button" title="Zoom out"><i class="bi bi-zoom-out"></i></button>
+            <button class="btn btn-outline-secondary btn-sm" id="timelineZoomLabel" type="button" disabled>24h</button>
+            <button class="btn btn-outline-secondary btn-sm" id="timelineZoomIn" type="button" title="Zoom in"><i class="bi bi-zoom-in"></i></button>
+            <button class="btn btn-outline-secondary btn-sm" id="timelineFit" type="button" title="Fit day"><i class="bi bi-arrows-fullscreen"></i></button>
+          </div>
+        </div>
+      </div>
+      <div class="card mb-3">
+        <div class="card-header d-flex justify-content-between align-items-center">
+          <span id="timelineSummary">Loading recordings…</span>
+          <span class="small text-secondary" id="timelineClock"></span>
+        </div>
+        <div class="card-body">
+          <div id="timeline-shell">
+            <div class="timeline-day" id="timelineDay">
+              <div class="timeline-empty" id="timelineEmpty">No recordings for this day.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-header d-flex justify-content-between align-items-center">
+          <span>Playback</span>
+          <span class="small text-secondary recording-meta" id="playerLabel">Select a segment</span>
+        </div>
+        <div class="card-body p-0">
+          <video id="player" controls playsinline preload="metadata" muted autoplay></video>
+        </div>
       </div>
     </section>
+
+    <div class="preview-endpoints text-center" id="preview-endpoints">
+      <small>Direct endpoints. Click a link to copy its URL to clipboard.</small>
+      <div class="dropdown d-lg-none mt-2" id="preview-endpoint-dropdown">
+        <button class="btn btn-outline-secondary btn-sm dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">
+          <i class="bi bi-link-45deg"></i> Endpoints
+        </button>
+        <ul class="dropdown-menu" id="preview-endpoint-dropdown-menu"></ul>
+      </div>
+      <div class="preview-endpoint-list mx-4 d-none d-lg-inline-flex" id="preview-endpoint-list"></div>
+    </div>
   </div>
 </main>
 
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/js/bootstrap.bundle.min.js"
-  integrity="sha384-FKyoEForCGlyvwx9Hj09JcYn3nv7wiPVlz7YYwJrWVcXK/BmnVDxM+D2scQbITxI" crossorigin="anonymous"></script>
+<script src="/a/vendor/bootstrap.bundle.min.js"></script>
 <script src="/a/main.js"></script>
 <script src="/a/runtime-config.js"></script>
 <script src="/a/control-bar.js"></script>
@@ -559,11 +619,9 @@
 
     streamSelect.value = defaultStream === "1" ? "1" : "0";
     setConnectedUi(false);
-    setStatus("Connecting...");
-    startWebrtc().catch((err) => {
-      console.warn("Auto-connect failed:", err);
-      setStatus("Auto-connect failed. Click Connect to try again.");
-    });
+    // Start disconnected: the live WebRTC stream shares the WiFi link with the
+    // recordings playback below, so connect only when the user asks for it.
+    setStatus("Live view disconnected. Click Connect to start it.");
 
     window.addEventListener("pagehide", () => {
       if (pc || sessionResource) {
@@ -573,5 +631,6 @@
   })();
 </script>
 <script src="/a/zoom.js"></script>
+<script src="/a/timeline.js?v=20261210rec"></script>
 </body>
 </html>

@@ -16,8 +16,14 @@ case "$1" in
 		case "$last" in ''|*[!0-9]*) last=0 ;; esac
 		src=""
 		if [ "$last" -ge 1577836800 ]; then
+			pre=$(date +%s 2>/dev/null)
+			case "$pre" in ''|*[!0-9]*) pre=0 ;; esac
 			if date -s "@$last" >/dev/null 2>&1; then
 				src="last-known"
+				# remember the early step: the first rmr segment may have
+				# been opened before this pass and carries a 1970 name
+				echo "$pre" > /run/clock.early.old
+				echo "$last" > /run/clock.early.new
 			fi
 		fi
 		if [ -z "$src" ]; then

@@ -23,6 +23,7 @@
   let offset = -new Date().getTimezoneOffset() * 60;
   let segments = [];
   let selected = null;
+  let advanceState = "idle";
   let objectUrl = "";
   let loadToken = 0;
   let scrubbing = false;
@@ -107,14 +108,14 @@
     let nearest = null;
     let nearestDistance = Infinity;
     for (const s of segments) {
-      const mid = s.start + SEGMENT_MS / 2;
+      const mid = (s.start + s.end) / 2;
       const distance = Math.abs(mid - center);
       if (distance < nearestDistance) {
         nearest = s;
         nearestDistance = distance;
       }
     }
-    return nearest ? nearest.start + SEGMENT_MS / 2 : center;
+    return nearest ? (nearest.start + nearest.end) / 2 : center;
   }
 
   function setZoom(index, anchorMs) {
@@ -189,7 +190,7 @@
       const el = document.createElement("div");
       el.className = "timeline-segment";
       if (selected && selected.path === s.path) el.classList.add("active");
-      if (Date.now() - s.start < 10 * 60000) el.classList.add("live");
+      if (s.live) el.classList.add("live");
       const left = ((Math.max(s.start, start) - start) / viewDuration) * 100;
       const width = ((Math.min(s.end, end) - Math.max(s.start, start)) / viewDuration) * 100;
       el.style.left = left + "%";
@@ -239,19 +240,24 @@
 
   async function playSegment(s, offsetSec = 0, autoplay = true) {
     const token = ++loadToken;
+    advanceState = "loading";
     selected = s;
     const label = `${fmtTime(s.start)} · ${fmtOffset(offset)}`;
     playerLabel.textContent = `Loading ${s.path.split("/").slice(-2).join("/")}…`;
     render();
     try {
-      const response = await fetch(VIDEO + s.path, { cache: "no-store" });
-      if (!response.ok) throw new Error("HTTP " + response.status);
-      const blob = await response.blob();
+      // Brave's Range handling on this CGI stalled playback; the validated
+      // browser fix (2026-12-02 session) is one whole-file fetch + Blob URL.
+      const blob = await loadBlob(s.path);
       if (token !== loadToken) return;
       if (objectUrl) URL.revokeObjectURL(objectUrl);
       objectUrl = URL.createObjectURL(blob);
-      player.src = objectUrl;
+      // Muted autoplay is allowed without user activation; start as soon as
+      // the blob is attached instead of only after the metadata wait.
       player.muted = true;
+      player.autoplay = true;
+      player.src = objectUrl;
+      if (autoplay) player.play().catch(() => {});
       playerLabel.textContent = label + " · " + (blob.size / 1048576).toFixed(1) + " MB";
       await new Promise((resolve) => {
         if (player.readyState >= 1) return resolve();
@@ -264,7 +270,14 @@
       const seek = Math.max(0, Math.min(offsetSec, duration || offsetSec));
       if (seek > 0) player.currentTime = seek;
       updatePlayhead();
-      if (autoplay) await player.play().catch(() => {});
+      if (autoplay) {
+        try {
+          await player.play();
+        } catch (_) {
+          playerLabel.textContent = label + " · press play";
+        }
+      }
+      prefetchNext();
     } catch (error) {
       if (token === loadToken) {
         playerLabel.textContent = "Unable to load " + s.path.split("/").pop() + ": " + error.message;
@@ -273,12 +286,12 @@
   }
 
   async function playNext() {
-    if (!selected || !segments.length) return;
-    const ordered = [...segments].sort((a, b) => a.start - b.start);
-    let index = ordered.findIndex((s) => s.path === selected.path);
-    if (index < 0) index = ordered.findIndex((s) => s.start === selected.start);
-    const next = ordered[index + 1];
-    if (!next) return;
+    if (!selected) return;
+    const next = segmentNextOf(selected);
+    if (!next) {
+      playerLabel.textContent = "End of recordings";
+      return;
+    }
     const nextKey = localDateKey(next.start);
     if (dateEl.value !== nextKey) {
       dateEl.value = nextKey;
@@ -347,7 +360,64 @@
 
   player.addEventListener("timeupdate", updatePlayhead);
   player.addEventListener("loadedmetadata", updatePlayhead);
-  player.addEventListener("ended", playNext);
+  const blobCache = new Map();
+  function cacheGet(key) {
+    const blob = blobCache.get(key);
+    if (blob) { blobCache.delete(key); blobCache.set(key, blob); }
+    return blob;
+  }
+  function cachePut(key, blob) {
+    blobCache.delete(key);
+    blobCache.set(key, blob);
+    while (blobCache.size > 3) {
+      const oldest = blobCache.keys().next().value;
+      blobCache.delete(oldest);
+    }
+  }
+  async function loadBlob(path) {
+    let blob = cacheGet(path);
+    if (!blob) {
+      const response = await fetch(VIDEO + path, { cache: "no-store" });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+      blob = await response.blob();
+      cachePut(path, blob);
+    }
+    return blob;
+  }
+  function segmentNextOf(s) {
+    if (!segments.length) return null;
+    const ordered = [...segments].sort((a, b) => a.start - b.start);
+    let index = ordered.findIndex((x) => x.path === s.path);
+    if (index < 0) index = ordered.findIndex((x) => x.start === s.start);
+    return ordered[index + 1] || null;
+  }
+  function prefetchNext() {
+    try {
+      const next = segmentNextOf(selected);
+      if (!next || blobCache.has(next.path)) return;
+      fetch(VIDEO + next.path, { cache: "no-store" })
+        .then((r) => (r.ok ? r.blob() : null))
+        .then((b) => { if (b) cachePut(next.path, b); })
+        .catch(() => {});
+    } catch (_) {}
+  }
+  function requestAdvance() {
+    if (advanceState !== "armed") return;
+    advanceState = "firing";
+    playNext().catch(() => {});
+  }
+  // Only arm once the new clip is actually playing, so the previous clip's
+  // tail events cannot cascade multiple advances.
+  player.addEventListener("playing", () => { if (selected) advanceState = "armed"; });
+  player.addEventListener("ended", requestAdvance);
+  player.addEventListener("timeupdate", () => {
+    if (!selected || advanceState !== "armed") return;
+    const d = player.duration;
+    if (Number.isFinite(d) && d > 0 && d - player.currentTime <= 0.4) requestAdvance();
+  });
+  player.addEventListener("canplay", () => {
+    if (player.autoplay && player.paused) player.play().catch(() => {});
+  });
 
   async function setTimezone(value) {
     offset = Number(value);
@@ -372,6 +442,26 @@
       const data = await response.json();
       if (data.tz_set) offset = Number(data.offset || 0);
       segments = (data.segments || []).map(parseSegment).sort((a, b) => a.start - b.start);
+      // Segments are contiguous on disk (rmr writes whole files back to back):
+      // derive the real segment length from the spacing instead of assuming
+      // one minute, otherwise a 5-minute segment shows a 4-minute hole.
+      const gaps = [];
+      for (let i = 1; i < segments.length; i++) {
+        const d = segments[i].start - segments[i - 1].start;
+        if (d > 30000 && d <= 30 * 60000) gaps.push(d);
+      }
+      gaps.sort((a, b) => a - b);
+      const typical = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 5 * 60000;
+      const nowMs = Date.now();
+      for (let i = 0; i < segments.length; i++) {
+        const s = segments[i];
+        const next = segments[i + 1];
+        let end = next ? next.start : s.start + typical;
+        if (end - s.start > Math.max(2 * typical, 15 * 60000)) end = s.start + typical;
+        if (i === segments.length - 1 && nowMs - s.start < 30 * 60000) end = Math.max(end, nowMs);
+        s.end = Math.max(s.start + 1000, end);
+        s.live = i === segments.length - 1 && nowMs - s.start < 30 * 60000;
+      }
       makeTzOptions();
 
       const latest = segments.reduce((a, b) => (!a || b.start > a.start ? b : a), null);
@@ -383,11 +473,45 @@
       }
       updateZoomLabel();
       render();
+      // On the live-preview page the playback window mirrors the earlier
+      // camera-preview behaviour: show the latest completed segment at once.
+      if ((document.body.id === "page-preview" || document.body.id === "page-recordings") && !selected && segments.length) {
+        const pick = segments.length > 1 ? segments[segments.length - 2] : segments[0];
+        player.muted = true;
+        playSegment(pick, 0, true).catch(() => {});
+      }
     } catch (error) {
       summaryEl.textContent = "Unable to load recordings.";
       emptyEl.textContent = error.message;
       setEmpty(true);
     }
+  }
+
+  // Fast initial playback: resolve the newest completed clip directly and
+  // stream it, instead of waiting for the full timeline scan / whole-file blob.
+  function segmentFromPath(path, size) {
+    const parts = String(path || "").split("/");
+    if (parts.length < 3) return null;
+    const name = parts[parts.length - 1].replace(/\.mp4$/, "").replace(/\.[0-9]+$/, "");
+    const day = parts[parts.length - 3];
+    const [y, m, d] = String(day).split("-").map(Number);
+    const [hh, mm, ss] = name.split("-").map(Number);
+    if (![y, m, d, hh, mm, ss].every(Number.isFinite)) return null;
+    const start = Date.UTC(y, m - 1, d, hh, mm, ss);
+    return { path, size: Number(size) || 0, start, end: start + 60000 };
+  }
+
+  async function playLatestFast() {
+    if (selected) return;
+    try {
+      const response = await fetch("/x/latest-recording.cgi", { cache: "no-store" });
+      if (!response.ok) return;
+      const data = await response.json();
+      const seg = segmentFromPath(data.path, data.size);
+      if (!seg || selected) return;
+      player.muted = true;
+      await playSegment(seg, 0, true);
+    } catch (_) { /* fall back to the timeline load */ }
   }
 
   tzEl.addEventListener("change", (e) => setTimezone(e.target.value));
@@ -413,4 +537,5 @@
 
   makeTzOptions();
   load();
+  if (document.body.id === "page-preview" || document.body.id === "page-recordings") playLatestFast();
 })();

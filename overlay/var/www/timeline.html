@@ -25,6 +25,7 @@
     .timeline-ruler-label { position: absolute; bottom: 3px; color: #8fa3b5; font-size: .68rem; }
     .timeline-empty { position: absolute; inset: 0; display: grid; place-items: center;
       color: #8fa3b5; font-size: .9rem; }
+    .timeline-playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #f0a020; display: none; pointer-events: none; z-index: 2; }
     #player { background: #000; width: 100%; max-height: 58vh; }
     .recording-meta { font-variant-numeric: tabular-nums; }
   </style>
@@ -54,6 +55,12 @@
         <button class="btn btn-outline-secondary btn-sm" id="timelineRefresh" type="button">
           <i class="bi bi-arrow-clockwise me-1"></i>Refresh
         </button>
+        <div class="btn-group" role="group" aria-label="Timeline zoom">
+          <button class="btn btn-outline-secondary btn-sm" id="timelineZoomOut" type="button" title="Zoom out"><i class="bi bi-zoom-out"></i></button>
+          <button class="btn btn-outline-secondary btn-sm" id="timelineZoomLabel" type="button" disabled>24h</button>
+          <button class="btn btn-outline-secondary btn-sm" id="timelineZoomIn" type="button" title="Zoom in"><i class="bi bi-zoom-in"></i></button>
+          <button class="btn btn-outline-secondary btn-sm" id="timelineFit" type="button" title="Fit day"><i class="bi bi-arrows-fullscreen"></i></button>
+        </div>
       </div>
     </div>
 
@@ -77,7 +84,7 @@
         <span class="small text-secondary recording-meta" id="playerLabel">Select a segment</span>
       </div>
       <div class="card-body p-0">
-        <video id="player" controls playsinline preload="metadata"></video>
+        <video id="player" controls playsinline preload="metadata" muted autoplay></video>
       </div>
     </div>
   </div>
@@ -91,6 +98,6 @@
 <script src="/a/control-bar.js"></script>
 <script src="/a/navigation.js"></script>
 <script src="/a/footer.js"></script>
-<script src="/a/timeline.js?v=20261125"></script>
+<script src="/a/timeline.js?v=20261210rec"></script>
 </body>
 </html>

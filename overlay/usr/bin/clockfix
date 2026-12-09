@@ -13,9 +13,17 @@ OLD=$(cat /run/clock.old 2>/dev/null)
 NEW=$(cat /run/clock.new 2>/dev/null)
 [ -n "$OLD" ] && [ -n "$NEW" ] || exit 0
 case "$OLD$NEW" in *[!0-9]*) exit 0 ;; esac
-[ "$NEW" -gt "$OLD" ] || exit 0
+# a backward NTP nudge still needs the failsafe/early pass; clamp the delta
+[ "$NEW" -ge "$OLD" ] || NEW=$OLD
 DELTA=$((NEW - OLD))
-[ "$DELTA" -gt 0 ] || exit 0
+CURYEAR=$(date -u -d "@$NEW" +%Y 2>/dev/null)
+[ -n "$CURYEAR" ] || CURYEAR=2026
+EARLY_OLD=$(cat /run/clock.early.old 2>/dev/null)
+EARLY_NEW=$(cat /run/clock.early.new 2>/dev/null)
+case "$EARLY_OLD$EARLY_NEW" in
+	''|*[!0-9]*) EARLY_OLD="" ;;
+	*) [ "$EARLY_NEW" -gt "$EARLY_OLD" ] || EARLY_OLD="" ;;
+esac
 
 log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "$LOG"; }
 log "start old=$OLD new=$NEW delta=$DELTA"
@@ -26,8 +34,9 @@ for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
 	for f in "$root"/*/*/*.mp4; do
 		[ -f "$f" ] || continue
 		mt=$(stat -c %Y "$f" 2>/dev/null) || continue
-		# rmr may still be writing the newest segment
-		[ $((NOW - mt)) -lt 60 ] && continue
+		# rmr may still be writing the newest segment; pre-step mtimes may
+		# legitimately sit in the near future relative to this early boot
+		[ $((NOW - mt)) -ge 0 ] && [ $((NOW - mt)) -lt 60 ] && continue
 		base=${f##*/}
 		name=${base%.mp4}
 		hh=$(basename "$(dirname "$f")")
@@ -36,6 +45,7 @@ for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
 			[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
 			*) continue ;;
 		esac
+		early=0
 		suffix=""
 		case "$name" in
 			*.*) suffix=".${name##*.}"; name=${name%.*} ;;
@@ -45,15 +55,33 @@ for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
 			*) continue ;;
 		esac
 		tc=$(printf '%s' "$name" | tr '-' ':')
+		tname=$(date -u -d "$day $tc" +%s 2>/dev/null) || continue
 		if [ "$day" = "1970-01-01" ]; then
-			t=$(date -u -d "1970-01-01 $tc" +%s 2>/dev/null) || continue
+			# the rmr segment opened before the early last-known clock was
+			# applied: place it by its name against that early step
+			if [ -n "$EARLY_OLD" ]; then
+				t=$((EARLY_NEW + (tname - EARLY_OLD)))
+				early=1
+			else
+				t=$mt
+			fi
+		elif [ "${day%%-*}" != "$CURYEAR" ]; then
+			# bogus failsafe date from an earlier boot: trust the write time
+			[ $((mt - OLD)) -ge -600 ] && [ $((mt - OLD)) -le 180 ] || continue
+			t=$mt
 		else
-			t=$(date -u -d "$day $tc" +%s 2>/dev/null) || continue
-			# only clips recorded under the pre-step (last-known) clock:
-			# their named time sits next to OLD; older real recordings do not
-			[ $((t - OLD)) -le 300 ] && [ $((OLD - t)) -le 300 ] || continue
+			# already placed earlier in this pass/boot?
+			grep -qxF "$f" /run/clockfix.placed 2>/dev/null && continue
+			# real date: only a name at or before the pre-step value is a
+			# pre-step clip (a corrected one is named OLD+DELTA)
+			[ "$tname" -le "$OLD" ] && [ $((OLD - tname)) -le 300 ] || continue
+			t=$tname
 		fi
-		t2=$((t + DELTA))
+		if [ "$early" -eq 1 ]; then
+			t2=$t
+		else
+			t2=$((t + DELTA))
+		fi
 		d2=$(date -u -d "@$t2" +%Y-%m-%d) || continue
 		h2=$(date -u -d "@$t2" +%H) || continue
 		m2=$(date -u -d "@$t2" +%M) || continue
@@ -61,7 +89,20 @@ for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
 		newbase="$h2-$m2-$s2$suffix.mp4"
 		dest="$root/$d2/$h2"
 		mkdir -p "$dest" 2>/dev/null || continue
+		# a second clip can map onto the same second (early-boot segment and
+		# the first real-domain one): give it the next free segment number
+		if [ "$dest/$newbase" = "$f" ]; then
+			continue
+		fi
+		if [ -e "$dest/$newbase" ]; then
+			n=1
+			while [ -e "$dest/${h2}-${m2}-${s2}.${n}.mp4" ]; do
+				n=$((n + 1))
+			done
+			newbase="${h2}-${m2}-${s2}.${n}.mp4"
+		fi
 		if mv -f "$f" "$dest/$newbase" 2>/dev/null; then
+			echo "$dest/$newbase" >> /run/clockfix.placed 2>/dev/null || true
 			log "moved $f -> $dest/$newbase"
 		else
 			log "move failed $f"

@@ -13,3 +13,19 @@ env |
 	sort >/run/sync_status
 
 [ "$action" = "step" ] || [ "$action" = "stratum" ] && touch /run/sync_success
+
+# A step can arrive from the long-running daemon after the boot-time
+# clock-service already stamped clips with a bad value.  Repair them:
+# offset is the correction size; the pre-step clock is now - |offset|.
+if [ "$action" = "step" ]; then
+	o=${offset%%.*}
+	o=${o#-}
+	case "$o" in ''|*[!0-9]*) o=0 ;; esac
+	now=$(date +%s)
+	if [ "$o" -gt 0 ]; then
+		printf '%s\n' "$((now - o))" > /run/clock.old
+		printf '%s\n' "$now" > /run/clock.new
+		rm -f /run/clockfix.placed 2>/dev/null
+		[ -x /usr/bin/clockfix ] && /usr/bin/clockfix &
+	fi
+fi
