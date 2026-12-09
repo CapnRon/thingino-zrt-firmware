@@ -50,6 +50,14 @@ make CAMERA=wansview_a1_t23zn_zrt GIT_BRANCH=zrt-faststart \
 make fast CAMERA=wansview_a1_t23zn_zrt GIT_BRANCH=zrt-faststart
 ```
 
+- After an incremental build, **verify `/etc/raptor.conf` in the packed image**.
+  The final target copy can go stale via the per-package hardlink even when the
+  regenerated `per-package/thingino-raptor-config/target/etc/raptor.conf` is
+  correct. If `segment_minutes`/`min_free_mb` are missing, copy the per-package
+  conf to `$B/target/etc/raptor.conf` (or rerun
+  `make thingino-raptor-config-reconfigure`) and repack. A fresh clone builds
+  them correctly.
+
 ## Verify
 
 ```sh
