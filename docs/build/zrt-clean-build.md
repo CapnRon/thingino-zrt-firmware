@@ -50,13 +50,13 @@ make CAMERA=wansview_a1_t23zn_zrt GIT_BRANCH=zrt-faststart \
 make fast CAMERA=wansview_a1_t23zn_zrt GIT_BRANCH=zrt-faststart
 ```
 
-- After an incremental build, **verify `/etc/raptor.conf` in the packed image**.
-  The final target copy can go stale via the per-package hardlink even when the
-  regenerated `per-package/thingino-raptor-config/target/etc/raptor.conf` is
-  correct. If `segment_minutes`/`min_free_mb` are missing, copy the per-package
-  conf to `$B/target/etc/raptor.conf` (or rerun
-  `make thingino-raptor-config-reconfigure`) and repack. A fresh clone builds
-  them correctly.
+- The ZRT pack now re-runs `target-finalize` and the WebUI paranoid rewrite on
+  every build, so overlay/raptor page and `raptor.conf` changes always land in
+  `system.squashfs`. Still verify inside the squashfs after an incremental
+  build: 0 CDN refs across `/var/www/*.html`, `/recordings.html`/`timeline.html`
+  loading `/a/plugins.js`, and the recording keys. If the raptor-config target
+  lags, run `make thingino-raptor-config-reconfigure` and repack (a fresh clone
+  is always correct).
 
 ## Verify
 

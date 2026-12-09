@@ -34,6 +34,13 @@
 - `/recordings.html`: the same recordings section without the live window;
   autoplays the latest completed segment; Direct endpoints at the bottom.
 - Top-level nav **Recordings** after **Preview** (`overlay/var/www/a/navigation.js`).
+- The custom pages load `/a/plugins.js` before `navigation.js`, so the raptor
+  plugin populates the **Streamer** menu (Image Quality, RTSP Main/Substream,
+  OSD, Sensor IQ, Streamer config/log, Restart streamer); the raptor streamer
+  pages use local `/a/vendor/*` assets.
+- The ZRT pack runs the WebUI **paranoid rewrite** itself (the Buildroot
+  `ROOTFS_PRE_CMD_HOOK` never runs here): 44 stock/plugin pages are rewritten to
+  local assets and a leftover CDN ref fails nothing — verify 0 CDN refs.
 - WebUI paranoid local assets (`BR2_PACKAGE_THINGINO_WEBUI_PARANOID=y`,
   `/a/vendor/*` 474 KB) — without it pages fall back to CDN and load stalls.
 - RHD (`rhd`, :8443 old preview) and WireGuard removed
