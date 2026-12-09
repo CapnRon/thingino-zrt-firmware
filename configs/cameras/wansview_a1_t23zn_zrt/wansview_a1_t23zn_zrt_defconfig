@@ -1,7 +1,7 @@
 # NAME: Wansview A1 (T23ZN, OS02G10, ATBM6461) - ZRT fast boot
 # FRAG: soc-xburst1 core zrt
 #
-# SoC:    Ingenic T23ZN, XBurst1 MIPS32 R1, 64MB RAM (44M os + 20M rmem)
+# SoC:    Ingenic T23ZN, XBurst1 MIPS32 R1, 64MB RAM (38M os + 26M rmem)
 # Sensor: OmniVision OS02G10, I2C 0x3c, reg_addr_size=0 (ZRT bank-switch)
 # WiFi:   AltoBeam ATBM6461 on MMC1 (SDIO), manages the hardware MCU watchdog
 # Flash:  16MB NOR SPI
@@ -46,7 +46,7 @@ BR2_PACKAGE_HOST_SQUASHFS=y
 BR2_THINGINO_AUDIO=y
 BR2_THINGINO_BOOT_ZRT=y
 BR2_THINGINO_DEV_BATTERY=y
-BR2_THINGINO_RMEM_MB=20
+BR2_THINGINO_RMEM_MB=26
 BR2_THINGINO_SDCARD=y
 FLASH_SIZE_MB=16
 
