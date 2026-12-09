@@ -70,6 +70,9 @@ $(ZRT_ROOTFS): $(ZRT_IMAGES)/rootfs.cpio
 # pieces pruned from the initramfs). Mounted read-only and overlaid with data.
 $(ZRT_SYSTEM): $(ZRT_IMAGES)/rootfs.cpio
 	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) host-squashfs)
+	@if grep -q "^BR2_PACKAGE_THINGINO_WEBUI_PARANOID=y" $(BR2_CONFIG) 2>/dev/null; then \
+		python3 $(BR2_EXTERNAL)/package/thingino-webui/scripts/apply_paranoid_mode.py $(OUTPUT_DIR)/target/var/www; \
+	fi
 	@MKSQ=$$(for p in $(OUTPUT_DIR)/per-package/host-squashfs/host/bin/mksquashfs $(HOST_DIR)/bin/mksquashfs; do \
 		[ -x "$$p" ] && { echo "$$p"; break; }; done); \
 	[ -n "$$MKSQ" ] || { echo "zrt: mksquashfs not found" >&2; exit 1; }; \
