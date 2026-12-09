@@ -72,9 +72,10 @@ for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
 		else
 			# already placed earlier in this pass/boot?
 			grep -qxF "$f" /run/clockfix.placed 2>/dev/null && continue
-			# real date: only a name at or before the pre-step value is a
-			# pre-step clip (a corrected one is named OLD+DELTA)
-			[ "$tname" -le "$OLD" ] && [ $((OLD - tname)) -le 300 ] || continue
+			# real date: pre-step names sit around OLD; allow a small
+			# FS-lag window after OLD too (corrected clips are named far
+			# later at OLD+DELTA, so they stay out of this window)
+			[ "$tname" -le $((OLD + 180)) ] && [ $((OLD - tname)) -le 300 ] || continue
 			t=$tname
 		fi
 		if [ "$early" -eq 1 ]; then
