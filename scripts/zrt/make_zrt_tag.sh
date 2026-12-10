@@ -16,7 +16,7 @@ GEN=$1
 BASE_IN=$2
 OUT=$3
 ENV=${4:-senv;[HW];init_vw=1920;init_vh=1080;nrvbs=2;[IR];ir_mode=auto;ir_led=auto;[AUDIO];mic=on;[VIDEO];antiflicker=2;flip=off;[IVS];sense=3;clip_length=10;retrigger_time=30;[IOT];ZONE=Asia/Hong_Kong;TZ=HKT-8;fac=0;[DEV];device_type=4;[PMODE];pmode=1;eenv;}
-CMDLINE=${5:-console=ttyS1,115200n8 mem=38M@0x0 rmem=26M@0x2600000 root=/dev/ram0 rw rdinit=/init tx_isp_t23.source_sensor_fps=4 mtdparts=jz_sfc:512K(boot),384K(tag),2560K(kernel),1280K(rootfs),6016K(system),5632K(data),16M@0(all) lpj=6955008 quiet}
+CMDLINE=${5:-console=ttyS1,115200n8 mem=38M@0x0 rmem=26M@0x2600000 root=/dev/ram0 rw rdinit=/init mtdparts=jz_sfc:512K(boot),384K(tag),2560K(kernel),1280K(rootfs),6016K(system),5632K(data),16M@0(all) lpj=6955008 quiet}
 BOOTINFO=${6:-kernel=2560K@0xE0000 rootfs=1280K@0x360000}
 BASE=$BASE_IN
 if [ "$(stat -c%s "$BASE_IN")" -ne 360448 ]; then
