@@ -8,11 +8,28 @@ case "$1" in
 	start)
 		if pidof rvd >/dev/null 2>&1 && pidof rmr >/dev/null 2>&1; then klog skip; exit 0; fi
 		klog start
+		# ZRT pre-roll: encode the kernel's frozen pre-AE frame BEFORE rvd starts (rvd and this tool
+		# share the rmem window, so they must not run at the same time).
+		PRE=$RAMDIR/preroll.h264
+		mkdir -p "$RAMDIR"
+		rm -f "$PRE" "$PRE.part"
+		if [ -x /usr/bin/zrt-preroll ] && [ -r /proc/tx_isp_snapshot ]; then
+			if /usr/bin/zrt-preroll -q 30 -o "$PRE.part" >"$RAMDIR/preroll.log" 2>&1 && [ -s "$PRE.part" ]; then
+				mv "$PRE.part" "$PRE"; klog "preroll encoded"
+			else
+				rm -f "$PRE.part"; klog "preroll failed"
+			fi
+		fi
 		/etc/init.d/F00raptor start
 		mkdir -p "$RAMDIR" /var/run/rss
 		cp "$CONF" "$RAMCONF"
 		sed -i "s|^[[:space:]]*#*[[:space:]]*storage_path[[:space:]]*=.*|storage_path = /dev/shm/raptor|" "$RAMCONF"
 		sed -i "/^\[recording\]/,/^\[webrtc\]/s|^[[:space:]]*#*[[:space:]]*max_storage_mb[[:space:]]*=.*|max_storage_mb = 8|" "$RAMCONF"
+		if [ -s "$PRE" ]; then
+			sed -i "/^\\[recording\\]/a preroll_height = 1080" "$RAMCONF"
+			sed -i "/^\\[recording\\]/a preroll_width = 1920" "$RAMCONF"
+			sed -i "/^\\[recording\\]/a preroll_file = $PRE" "$RAMCONF"
+		fi
 		if pidof rmr >/dev/null 2>&1; then killall rmr 2>/dev/null; sleep 0.2; fi
 		TZ=UTC start-stop-daemon -S -b -x /usr/bin/rmr -- -c "$RAMCONF"
 		klog "rvd+rmr launched"

@@ -1,0 +1,9 @@
+config BR2_PACKAGE_ZRT_PREROLL
+	bool "ZRT fast-start pre-roll encoder"
+	depends on BR2_PACKAGE_OPENIMP
+	help
+	  Encodes the kernel's frozen pre-AE snapshot (/proc/tx_isp_snapshot)
+	  to an Annex B H.264 IDR with openimp's open IMP_Encoder_Yuv* API,
+	  before rvd starts. rmr ([recording] preroll_file) writes it as the
+	  first sample of the first recording so a clip opens on the earliest
+	  frame the sensor produced.

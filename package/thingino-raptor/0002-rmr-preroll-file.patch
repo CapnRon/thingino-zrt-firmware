@@ -1,0 +1,95 @@
+--- a/rmr/rmr_main.c
++++ b/rmr/rmr_main.c
+@@ -1191,6 +1191,58 @@
+ 	return true;
+ }
+ 
++/* ZRT fast start: open the first segment with the pre-AE key frame the kernel captured at
++ * ~0.35 s and zrt-preroll encoded before rvd started (recording.preroll_file, Annex B,
++ * SPS+PPS+IDR from the same encoder settings as the live stream). It becomes sample 0
++ * (dts 0); the live timeline is shifted so the first live frame follows one frame later. */
++#define PREROLL_MAX_BYTES (4u * 1024 * 1024)
++#define PREROLL_FRAME_US 41667
++static void segment_write_preroll(rmr_track_t *t, const rss_ring_slot_t *meta)
++{
++	rmr_state_t *st = t->st;
++	uint8_t *raw = NULL, *avcc = NULL;
++	FILE *f;
++	long sz;
++	int n;
++
++	if (!st->preroll_path[0] || st->preroll_done || t->codec != 0)
++		return;
++	if ((st->preroll_w && st->preroll_w != t->width) || (st->preroll_h && st->preroll_h != t->height))
++		return; /* wrong track: keep the file for the matching one */
++	st->preroll_done = true;
++	f = fopen(st->preroll_path, "rb");
++	if (!f)
++		return;
++	if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) <= 0 || (unsigned long)sz > PREROLL_MAX_BYTES ||
++	    fseek(f, 0, SEEK_SET) != 0) {
++		fclose(f);
++		return;
++	}
++	raw = malloc((size_t)sz);
++	avcc = malloc((size_t)sz + 64);
++	if (raw && avcc && fread(raw, 1, (size_t)sz, f) == (size_t)sz) {
++		n = rmr_annexb_to_avcc(raw, (uint32_t)sz, avcc, (uint32_t)sz + 64, 0);
++		if (n > 0) {
++			rmr_video_sample_t vs = {
++				.data = avcc,
++				.size = (uint32_t)n,
++				.dts = 0,
++				.pts = 0,
++				.is_key = true,
++			};
++			if (rmr_mux_write_video(t->mux, &vs) == 0) {
++				t->frames_written++;
++				t->v_ts_base = meta->timestamp - PREROLL_FRAME_US;
++				RSS_INFO("pre-roll key frame written first (%d bytes)", n);
++			}
++		}
++	}
++	fclose(f);
++	free(raw);
++	free(avcc);
++	unlink(st->preroll_path);
++}
++
+ static void track_write_segment(rmr_track_t *t, const rss_ring_slot_t *meta,
+ 				const uint8_t *mux_data, uint32_t mux_len)
+ {
+@@ -1242,6 +1294,7 @@
+ 		t->a_ts_base = -1;
+ 		t->frames_written = 0;
+ 		t->bytes_written = 0;
++		segment_write_preroll(t, meta);
+ 	}
+ 
+ 	/* DTS from ring timestamp */
+@@ -1726,6 +1779,13 @@
+ 		    rss_config_get_int(dctx.cfg, "timelapse", "file_frames", 0));
+ 	st.audio_enabled = rss_config_get_bool(dctx.cfg, "recording", "audio", true);
+ 	st.sei_timecode = rss_config_get_bool(dctx.cfg, "recording", "sei_timecode", true);
++	{
++		const char *pf = rss_config_get_str(dctx.cfg, "recording", "preroll_file", "");
++
++		snprintf(st.preroll_path, sizeof(st.preroll_path), "%s", pf ? pf : "");
++		st.preroll_w = (uint32_t)rss_config_get_int(dctx.cfg, "recording", "preroll_width", 0);
++		st.preroll_h = (uint32_t)rss_config_get_int(dctx.cfg, "recording", "preroll_height", 0);
++	}
+ 	st.sync_interval_ms = rss_config_get_int(dctx.cfg, "recording", "sync_interval_ms", 0);
+ 	tracks_init(&st);
+ 	int buffer_kb = rss_config_get_int(dctx.cfg, "recording", "write_buffer_kb", 1024);
+--- a/rmr/rmr.h
++++ b/rmr/rmr.h
+@@ -119,6 +119,9 @@
+ 	int mode;	   /* RMR_MODE_* */
+ 	bool sei_timecode; /* embed ST 0604 UTC SEI per frame */
+ 	bool gps;	   /* embed rtd telematics records */
++	char preroll_path[256]; /* ZRT: Annex B key frame to open the first segment with */
++	bool preroll_done;	/* one attempt per rmr run */
++	uint32_t preroll_w, preroll_h; /* expected track size (0 = unchecked) */
+ 
+ 	/* Provenance signing: one key, one chain per file */
+ 	bool sign_enabled;

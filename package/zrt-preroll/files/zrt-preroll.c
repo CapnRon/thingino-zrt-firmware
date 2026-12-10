@@ -1,0 +1,155 @@
+/*
+ * zrt-preroll: encode the kernel fast-start frozen snapshot (raw NV12, 1920x1088 layout)
+ * into one H.264 IDR access unit with the open OpenIMP native Helix encoder, via the
+ * unbound IMP_Encoder_Yuv* API.  Prototype for the ZRT sub-second pre-roll.
+ *
+ * usage: zrt-preroll [-i snapshot] [-o out.h264] [-q qp] [-w 1920] [-h 1080] [-t ts_us]
+ *
+ * SAFETY: allocates from the OpenIMP rmem arena, whose bookkeeping is per process.
+ * Do NOT run it next to a running rvd (two arenas over one window overlap).
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <imp/imp_common.h>
+#include <imp/imp_encoder.h>
+
+static double now_ms(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+}
+
+static long meminfo_kb(const char *key)
+{
+    char line[128];
+    long v = -1;
+    FILE *f = fopen("/proc/meminfo", "r");
+    size_t n = strlen(key);
+
+    if (!f)
+        return -1;
+    while (fgets(line, sizeof(line), f))
+        if (!strncmp(line, key, n)) {
+            sscanf(line + n, " %ld", &v);
+            break;
+        }
+    fclose(f);
+    return v;
+}
+
+int main(int argc, char **argv)
+{
+    const char *in_path = "/proc/tx_isp_snapshot";
+    const char *out_path = "/tmp/preroll.h264";
+    int qp = 24, w = 1920, h = 1080, opt;
+    long long ts = 0;
+    uint32_t size, got = 0;
+    void *vbm;
+    uint8_t *out;
+    uint32_t out_cap = 2u << 20;
+    IMPEncoderYuvIn in;
+    IMPEncoderYuvOut eo;
+    IMPFrameInfo frame;
+    void *enc = NULL;
+    FILE *f;
+    double t0, t1, t2;
+    long free0, free1;
+    int rc;
+
+    while ((opt = getopt(argc, argv, "i:o:q:w:h:t:")) != -1) {
+        switch (opt) {
+        case 'i': in_path = optarg; break;
+        case 'o': out_path = optarg; break;
+        case 'q': qp = atoi(optarg); break;
+        case 'w': w = atoi(optarg); break;
+        case 'h': h = atoi(optarg); break;
+        case 't': ts = atoll(optarg); break;
+        default: return 2;
+        }
+    }
+    /* frame-channel layout: width * 16-aligned height * 3/2, same as the live VBs */
+    size = (uint32_t)w * (((uint32_t)h + 15u) & ~15u) * 3u / 2u;
+    free0 = meminfo_kb("MemFree:");
+
+    vbm = IMP_Encoder_VbmAlloc(size, 4096);
+    if (!vbm) {
+        fprintf(stderr, "VbmAlloc(%u) failed\n", size);
+        return 1;
+    }
+    f = fopen(in_path, "rb");
+    if (!f) {
+        perror(in_path);
+        return 1;
+    }
+    while (got < size) {
+        size_t r = fread((uint8_t *)vbm + got, 1, size - got, f);
+        if (r == 0)
+            break;
+        got += (uint32_t)r;
+    }
+    fclose(f);
+    fprintf(stderr, "read %u/%u bytes from %s\n", got, size, in_path);
+    if (got != size)
+        return 1;
+    {
+        /* The kernel snapshot is in the frame-channel layout (chroma after w * 16-aligned h
+         * luma rows).  YuvEncode wants PACKED NV12 for heights that are not a multiple of 16
+         * (chroma right after w * h luma bytes) and re-aligns it itself. */
+        uint32_t ah = ((uint32_t)h + 15u) & ~15u;
+        if (ah != (uint32_t)h) {
+            memmove((uint8_t *)vbm + (size_t)w * h, (uint8_t *)vbm + (size_t)w * ah, (size_t)w * h / 2u);
+            size = (uint32_t)w * (uint32_t)h * 3u / 2u;
+            fprintf(stderr, "repacked to packed NV12, size now %u\n", size);
+        }
+    }
+
+    memset(&in, 0, sizeof(in));
+    in.type = PT_H264;
+    in.mode.rcMode = IMP_ENC_RC_MODE_FIXQP;
+    in.mode.attrH264FixQp.qp = (uint32_t)qp;
+    in.outFrmRate.frmRateNum = 24;
+    in.outFrmRate.frmRateDen = 1;
+    in.maxGop = 24;
+
+    t0 = now_ms();
+    rc = IMP_Encoder_YuvInit(&enc, w, h, &in);
+    t1 = now_ms();
+    fprintf(stderr, "YuvInit %dx%d qp=%d rc=%d (%.1f ms)\n", w, h, qp, rc, t1 - t0);
+    if (rc)
+        return 1;
+
+    memset(&frame, 0, sizeof(frame));
+    frame.width = (uint32_t)w;
+    frame.height = (uint32_t)h;
+    frame.pixfmt = 0x3231564e; /* NV12 */
+    frame.size = size;
+    frame.virAddr = (uint32_t)(uintptr_t)vbm;
+    frame.phyAddr = (uint32_t)IMP_Encoder_VbmV2P((intptr_t)vbm);
+    frame.timeStamp = ts;
+    fprintf(stderr, "frame virt=0x%08x phys=0x%08x size=%u\n", frame.virAddr, frame.phyAddr, frame.size);
+
+    out = malloc(out_cap);
+    eo.outAddr = out;
+    eo.outLen = out_cap;
+    t1 = now_ms();
+    rc = IMP_Encoder_YuvEncode(enc, frame, &eo);
+    t2 = now_ms();
+    fprintf(stderr, "YuvEncode rc=%d len=%u (%.1f ms)\n", rc, eo.outLen, t2 - t1);
+    if (rc == 0) {
+        f = fopen(out_path, "wb");
+        fwrite(out, 1, eo.outLen, f);
+        fclose(f);
+        fprintf(stderr, "wrote %s\n", out_path);
+    }
+    free1 = meminfo_kb("MemFree:");
+    fprintf(stderr, "MemFree kB: before %ld after %ld (delta %ld)\n", free0, free1, free0 - free1);
+    IMP_Encoder_YuvExit(enc);
+    IMP_Encoder_VbmFree(vbm);
+    return rc ? 1 : 0;
+}
