@@ -16,6 +16,8 @@ log() {
 start() {
 	[ -r "$SNAP" ] || return 0
 	mkdir -p "$OUT"
+	# F00raptor can run twice; the first capture already holds the frozen frame.
+	[ -e "$OUT/.snapshot-done" ] && return 0
 
 	# The procfs entry reports size 0; read it whole and check the result.
 	cat "$SNAP" > "$OUT/snapshot.part" 2>/dev/null || return 0
@@ -38,6 +40,7 @@ start() {
 		echo "fs_snap_ms=${ms:-unknown}"
 		echo "uptime=$up"
 	} > "$OUT/snapshot-${id}.txt"
+	touch "$OUT/.snapshot-done"
 	sync
 	log "captured $name $size bytes fs_snap_ms=${ms:-unknown}"
 }

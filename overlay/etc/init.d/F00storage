@@ -68,6 +68,16 @@ try_mount() {
 	return 1
 }
 
+preserve_snapshots() {
+	# Keep the pre-AE boot frame out of the rolling recording tree so
+	# retention cannot delete it on the next cleanup pass.
+	mkdir -p "$MNT/snapshots"
+	for f in "$MNT"/raptor/snapshot-*.nv12 "$MNT"/raptor/snapshot-*.txt; do
+		[ -e "$f" ] || continue
+		mv -f "$f" "$MNT/snapshots/" 2>/dev/null || true
+	done
+}
+
 migrate() {
 	mkdir -p "$MNT/raptor"
 	# Move the pre-SD RAM segment onto the card, then continue on SD.
@@ -82,6 +92,7 @@ migrate() {
 		if [ -d /dev/shm/raptor ]; then
 			cp -a /dev/shm/raptor/. "$MNT/raptor/" 2>/dev/null || true
 			sync
+			preserve_snapshots
 		fi
 		log "RAM segment migrated"
 	fi
