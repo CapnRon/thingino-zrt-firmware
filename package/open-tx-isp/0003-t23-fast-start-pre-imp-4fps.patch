@@ -1,0 +1,11 @@
+--- a/driver/t23/tx_isp_t23_fast_start.inc
++++ b/driver/t23/tx_isp_t23_fast_start.inc
+@@ -395,6 +395,8 @@
+ 	}
+ 	T23_FS_STEP("set_buf", t23_fs_isp_ioctl(REGTRACE_TX_ISP_SET_BUF, &ncu));
+ 	T23_FS_STEP("s_stream", t23_fs_isp_ioctl(REGTRACE_T23_VIDIOC_STREAMON, NULL));
++	/* ZRT: 4 fps pre-imp so primed ring survives until adoption */
++	T23_FS_STEP("set_fps4", (long)tisp_set_fps(0, 4));
+ 	t23_fs_sstream_armed = 1;		/* the next (first user) s_stream call is the vendor's skipped one */
+ 	T23_FS_STEP("link_setup", t23_fs_isp_ioctl(0x800456d0U, &link));
+ 	T23_FS_STEP("link_stream", t23_fs_isp_ioctl(0x800456d2U, NULL));
