@@ -1,0 +1,48 @@
+#!/bin/sh
+# F00snap -- persist the kernel fast-start pre-AE snapshot before rvd adopts
+# the primed ring.  The raw NV12 frame is written into the RAM recording tree
+# so F00storage's normal migration carries it to the SD card.
+
+SNAP=/proc/tx_isp_snapshot
+OUT=/dev/shm/raptor
+LOG=/var/log/boot-timing.log
+
+log() {
+	mkdir -p /var/log
+	awk '{printf "%.3f ", $1}' /proc/uptime >> "$LOG"
+	echo "f00snap: $*" >> "$LOG"
+}
+
+start() {
+	[ -r "$SNAP" ] || return 0
+	mkdir -p "$OUT"
+
+	# The procfs entry reports size 0; read it whole and check the result.
+	cat "$SNAP" > "$OUT/snapshot.part" 2>/dev/null || return 0
+	size=$(stat -c %s "$OUT/snapshot.part" 2>/dev/null || echo 0)
+	if [ "$size" -lt 1000000 ]; then
+		rm -f "$OUT/snapshot.part"
+		log "snapshot unavailable (${size} bytes)"
+		return 0
+	fi
+
+	id=$(cut -c1-8 /proc/sys/kernel/random/boot_id 2>/dev/null)
+	[ -n "$id" ] || id=$(awk '{print int($1)}' /proc/uptime)
+	name="snapshot-${id}.nv12"
+	mv "$OUT/snapshot.part" "$OUT/$name"
+	ms=$(cat /sys/module/tx_isp_t23/parameters/fs_snap_ms 2>/dev/null)
+	up=$(awk '{print $1}' /proc/uptime)
+	{
+		echo "file=$name"
+		echo "size=$size"
+		echo "fs_snap_ms=${ms:-unknown}"
+		echo "uptime=$up"
+	} > "$OUT/snapshot-${id}.txt"
+	sync
+	log "captured $name $size bytes fs_snap_ms=${ms:-unknown}"
+}
+
+case "$1" in
+	start) start ;;
+esac
+exit 0

@@ -16,6 +16,7 @@ case "$1" in
 		if pidof rmr >/dev/null 2>&1; then killall rmr 2>/dev/null; sleep 0.2; fi
 		TZ=UTC start-stop-daemon -S -b -x /usr/bin/rmr -- -c "$RAMCONF"
 		klog "rvd+rmr launched"
+		[ -x /etc/init.d/F00snap ] && /etc/init.d/F00snap start
 		;;
 	stop) true ;;
 esac
