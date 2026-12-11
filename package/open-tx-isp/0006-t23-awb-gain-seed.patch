@@ -1,0 +1,28 @@
+--- a/driver/t23/tx_isp_t23_core.c
++++ b/driver/t23/tx_isp_t23_core.c
+@@ -14610,6 +14610,11 @@
+ static uint regtrace_t23_source_awb_hlil_ct = 5084;
+ static uint regtrace_t23_source_awb_last_rgain = 0x820;
+ static uint regtrace_t23_source_awb_last_bgain = 0x858;
++/* ZRT white-balance seed (zrt-seed): the R/B gains the AWB settled on last boot.  Both set -> the first
++ * stream start writes them instead of the 1x bootstrap gains (green first frames). */
++static uint t23_seed_rgain, t23_seed_bgain;
++module_param_named(seed_rgain, t23_seed_rgain, uint, 0444);
++module_param_named(seed_bgain, t23_seed_bgain, uint, 0444);
+ static uint regtrace_t23_source_awb_last_mf_rg = 0x100;
+ static uint regtrace_t23_source_awb_last_mf_bg = 0x100;
+ static uint regtrace_t23_source_wb_mode;
+@@ -18210,6 +18215,13 @@
+ 
+ static void regtrace_t23_source_awb_write_static_startup(void)
+ {
++    if (!regtrace_t23_source_awb_kept && t23_seed_rgain && t23_seed_bgain) {
++        regtrace_t23_source_awb_last_rgain = min(t23_seed_rgain, 0x3fffU);
++        regtrace_t23_source_awb_last_bgain = min(t23_seed_bgain, 0x3fffU);
++        regtrace_t23_source_awb_kept = true;
++        printk(KERN_WARNING "t23: AWB seeded rgain=0x%x bgain=0x%x\n",
++               regtrace_t23_source_awb_last_rgain, regtrace_t23_source_awb_last_bgain);
++    }
+     uint32_t rgain = regtrace_t23_source_awb_kept ?
+         regtrace_t23_source_awb_last_rgain :
+         min(regtrace_t23_source_awb_bootstrap_rgain, 0x3fffU);

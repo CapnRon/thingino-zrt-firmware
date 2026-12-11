@@ -1,0 +1,19 @@
+#!/bin/sh
+# S92zrtseed -- remember the exposure the AE settled on so the next boot's
+# kernel fast-start pre-roll frames start at the right brightness
+# (see package/zrt-seed).  Saves only when the exposure moved noticeably.
+
+case "$1" in
+	start)
+		[ -x /usr/bin/zrt-seed ] || exit 0
+		(
+			sleep 20
+			/usr/bin/zrt-seed save 2>&1 | logger -t zrt-seed
+			sleep 70
+			/usr/bin/zrt-seed save 2>&1 | logger -t zrt-seed
+		) >/dev/null 2>&1 &
+		;;
+	stop|restart|reload) ;;
+	*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
+exit 0

@@ -1,0 +1,45 @@
+--- a/driver/t23/tx_isp_t23_ae_oem_glue.inc
++++ b/driver/t23/tx_isp_t23_ae_oem_glue.inc
+@@ -806,6 +806,22 @@
+ }
+ static uint32_t t23_aelift_init_w, t23_aelift_init_h, t23_aelift_init_fps;
+ static uint32_t t23_aelift_tgain;		/* last event-4 total gain, Q16 */
++
++/*
++ * ZRT exposure seed: the sensor exposure the previous boot's AE settled on
++ * (read back from ae_last_*, kept by userspace in a spare flash sector and
++ * passed in here at insmod).  A fresh AE start otherwise begins at the
++ * tiziano_ae_init start exposure, which makes the first pre-roll frames
++ * ~35% dark.  Seed values are sensor units (integration lines, sensor again
++ * register word) and the total gain Q16; all three must be set.
++ */
++static uint t23_seed_it, t23_seed_again, t23_seed_tgain;
++module_param_named(seed_it, t23_seed_it, uint, 0444);
++module_param_named(seed_again, t23_seed_again, uint, 0444);
++module_param_named(seed_tgain, t23_seed_tgain, uint, 0444);
++module_param_named(ae_last_it, t23_aelift_it, uint, 0444);
++module_param_named(ae_last_again, t23_aelift_again, uint, 0444);
++module_param_named(ae_last_tgain, t23_aelift_tgain, uint, 0444);
+ static uint32_t t23_aelift_ev_q10;		/* last event-6 scene EV, Q10 */
+ static uint32_t t23_aelift_ev_hi;
+ static bool t23_aelift_ev_seen;
+@@ -910,6 +926,19 @@
+ 		       "t23: stock AE0 resumed it=%u again=%u tgain=0x%x\n",
+ 		       it, again, t23_aelift_tgain);
+ 	}
++	/* ZRT: fresh start with a stored exposure: begin there instead of at the AE start exposure */
++	if (!ret && !resume && t23_seed_it && t23_seed_again && t23_seed_tgain) {
++		t23_aelift_it = t23_seed_it;
++		t23_aelift_again = t23_seed_again;
++		t23_aelift_tgain = t23_seed_tgain;
++		t23_aelift_expo_dirty = false;
++		t23_aelift_fs_drop();
++		regtrace_t23_call_sensor_exposure((t23_seed_again << 16) | t23_seed_it,
++						  "ae-oem-seed");
++		regtrace_t23_source_apply_total_gain_value(t23_seed_tgain, 0, false, false);
++		printk(KERN_WARNING "t23: stock AE0 seeded it=%u again=%u tgain=0x%x\n",
++		       t23_seed_it, t23_seed_again, t23_seed_tgain);
++	}
+ 	/* maximum gains set before the lift ran (fresh start only: a resumed
+ 	 * state already holds them) */
+ 	mutex_lock(&t23_aelift_mutex);

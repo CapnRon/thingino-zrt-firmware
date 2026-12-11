@@ -1,0 +1,19 @@
+--- a/driver/t23/tx_isp_t23_fast_start.inc
++++ b/driver/t23/tx_isp_t23_fast_start.inc
+@@ -433,6 +433,16 @@
+ 		goto out;
+ 	}
+ 	T23_FS_STEP("set_buf", t23_fs_isp_ioctl(REGTRACE_TX_ISP_SET_BUF, &ncu));
++	/* ZRT exposure seed: the sensor is registered now; give it the stored exposure before it streams,
++	 * so the first (pre-roll) frames are not taken at the sensor's power-on exposure */
++	if (t23_seed_it && t23_seed_again && t23_seed_tgain) {
++		int sret = regtrace_t23_call_sensor_exposure((t23_seed_again << 16) | t23_seed_it, "fast-start-seed");
++
++		if (!sret)
++			regtrace_t23_source_apply_total_gain_value(t23_seed_tgain, 0, false, false);
++		printk(KERN_NOTICE "t23: fast_start: exposure seed it=%u again=%u tgain=0x%x ret=%d\n",
++		       t23_seed_it, t23_seed_again, t23_seed_tgain, sret);
++	}
+ 	T23_FS_STEP("s_stream", t23_fs_isp_ioctl(REGTRACE_T23_VIDIOC_STREAMON, NULL));
+ 	t23_fs_sstream_armed = 1;		/* the next (first user) s_stream call is the vendor's skipped one */
+ 	T23_FS_STEP("link_setup", t23_fs_isp_ioctl(0x800456d0U, &link));

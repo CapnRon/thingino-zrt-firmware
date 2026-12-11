@@ -1,0 +1,6 @@
+config BR2_PACKAGE_ZRT_SEED
+	bool "ZRT exposure seed store"
+	help
+	  Keeps the sensor exposure the AE settled on in a spare 32K sector
+	  at the end of the tag partition, so the next boot's kernel
+	  fast-start pre-roll frames start at the right brightness.

@@ -48,6 +48,7 @@ $(ZRT_IMAGES)/rootfs.cpio: $(ZRT_INIT)
 	cp -f $(OUTPUT_DIR)/target/usr/share/sensor/os02g10-t23.bin $$STAGE/etc/sensor/ && \
 		echo "zrt: initramfs IQ os02g10-t23.bin"; \
 	cp -f $(OUTPUT_DIR)/target/bin/busybox $$STAGE/bin/busybox; \
+	[ -x $(OUTPUT_DIR)/target/usr/bin/zrt-seed ] && cp -f $(OUTPUT_DIR)/target/usr/bin/zrt-seed $$STAGE/bin/zrt-seed && echo "zrt: initramfs zrt-seed"; \
 	cp -f $(OUTPUT_DIR)/target/lib/ld-uClibc-*.so $(OUTPUT_DIR)/target/lib/libuClibc-*.so $$STAGE/lib/; \
 	LIBC=$$(basename $$(ls $(OUTPUT_DIR)/target/lib/libuClibc-*.so | head -1)); \
 	LOADER=$$(basename $$(ls $(OUTPUT_DIR)/target/lib/ld-uClibc-*.so | head -1)); \
