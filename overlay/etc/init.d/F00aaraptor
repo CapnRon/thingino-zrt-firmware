@@ -8,24 +8,32 @@ case "$1" in
 	start)
 		if pidof rvd >/dev/null 2>&1 && pidof rmr >/dev/null 2>&1; then klog skip; exit 0; fi
 		klog start
-		# ZRT pre-roll: encode the kernel's frozen pre-AE frame BEFORE rvd starts (rvd and this tool
-		# share the rmem window, so they must not run at the same time).
+		# ZRT pre-roll: encode the kernel's frozen pre-AE frames BEFORE rvd starts (rvd and this tool
+		# share the rmem window, so they must not run at the same time).  The frames were copied by
+		# the ISP driver every <preroll_every> sensor frames (25 fps) starting at the first one.
 		PRE=$RAMDIR/preroll.h264
 		mkdir -p "$RAMDIR"
 		rm -f "$PRE" "$PRE.part"
+		FSP=/sys/module/tx_isp_t23/parameters
+		NFR=$(cat $FSP/preroll_count 2>/dev/null); EVERY=$(cat $FSP/preroll_every 2>/dev/null)
+		[ -n "$NFR" ] && [ "$NFR" -ge 1 ] 2>/dev/null || NFR=1
+		[ -n "$EVERY" ] && [ "$EVERY" -ge 1 ] 2>/dev/null || EVERY=8
 		if [ -x /usr/bin/zrt-preroll ] && [ -r /proc/tx_isp_snapshot ]; then
-			if /usr/bin/zrt-preroll -q 30 -o "$PRE.part" >"$RAMDIR/preroll.log" 2>&1 && [ -s "$PRE.part" ]; then
-				mv "$PRE.part" "$PRE"; klog "preroll encoded"
+			if /usr/bin/zrt-preroll -q 30 -n "$NFR" -d $((EVERY * 40000)) -o "$PRE.part" >"$RAMDIR/preroll.log" 2>&1 && [ -s "$PRE.part" ]; then
+				mv "$PRE.part" "$PRE"; klog "preroll encoded ($NFR frames)"
 			else
 				rm -f "$PRE.part"; klog "preroll failed"
 			fi
 		fi
+		# persist the raw first frame and release the kernel's pre-roll buffer (3 MB per frame)
+		[ -x /etc/init.d/F00snap ] && /etc/init.d/F00snap start
 		/etc/init.d/F00raptor start
 		mkdir -p "$RAMDIR" /var/run/rss
 		cp "$CONF" "$RAMCONF"
 		sed -i "s|^[[:space:]]*#*[[:space:]]*storage_path[[:space:]]*=.*|storage_path = /dev/shm/raptor|" "$RAMCONF"
 		sed -i "/^\[recording\]/,/^\[webrtc\]/s|^[[:space:]]*#*[[:space:]]*max_storage_mb[[:space:]]*=.*|max_storage_mb = 8|" "$RAMCONF"
 		if [ -s "$PRE" ]; then
+			sed -i "/^\\[recording\\]/a preroll_interval_ms = $((EVERY * 40))" "$RAMCONF"
 			sed -i "/^\\[recording\\]/a preroll_height = 1080" "$RAMCONF"
 			sed -i "/^\\[recording\\]/a preroll_width = 1920" "$RAMCONF"
 			sed -i "/^\\[recording\\]/a preroll_file = $PRE" "$RAMCONF"
@@ -33,7 +41,6 @@ case "$1" in
 		if pidof rmr >/dev/null 2>&1; then killall rmr 2>/dev/null; sleep 0.2; fi
 		TZ=UTC start-stop-daemon -S -b -x /usr/bin/rmr -- -c "$RAMCONF"
 		klog "rvd+rmr launched"
-		[ -x /etc/init.d/F00snap ] && /etc/init.d/F00snap start
 		;;
 	stop) true ;;
 esac

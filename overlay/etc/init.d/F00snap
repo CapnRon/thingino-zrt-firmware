@@ -43,6 +43,8 @@ start() {
 	touch "$OUT/.snapshot-done"
 	sync
 	log "captured $name $size bytes fs_snap_ms=${ms:-unknown}"
+	# free the kernel pre-roll buffer(s): 3 MB each on a 32 MB system
+	[ -w /proc/tx_isp_preroll ] && echo 1 > /proc/tx_isp_preroll 2>/dev/null
 }
 
 case "$1" in

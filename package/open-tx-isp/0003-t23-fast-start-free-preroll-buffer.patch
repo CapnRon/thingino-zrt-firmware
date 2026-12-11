@@ -1,0 +1,152 @@
+--- a/driver/t23/tx_isp_t23_fast_start.inc
++++ b/driver/t23/tx_isp_t23_fast_start.inc
+@@ -78,36 +78,75 @@
+ static struct proc_dir_entry *t23_fs_snap_proc;
+ static struct proc_dir_entry *t23_fs_preroll_proc;
+ 
++static DEFINE_MUTEX(t23_fs_snap_lock);
++
+ static ssize_t t23_fs_preroll_read(struct file *file, char __user *buf, size_t n, loff_t *ppos)
+ {
+ 	uint total = t23_fs_snap_size * t23_fs_preroll_count;
++	ssize_t ret = 0;
+ 
++	mutex_lock(&t23_fs_snap_lock);
+ 	if (!t23_fs_snap_buf || !total || *ppos < 0 || *ppos >= total)
+-		return 0;
++		goto out;
+ 	if (n > total - *ppos)
+ 		n = total - *ppos;
+-	if (copy_to_user(buf, (char *)t23_fs_snap_buf + *ppos, n))
+-		return -EFAULT;
++	if (copy_to_user(buf, (char *)t23_fs_snap_buf + *ppos, n)) {
++		ret = -EFAULT;
++		goto out;
++	}
+ 	*ppos += n;
++	ret = n;
++out:
++	mutex_unlock(&t23_fs_snap_lock);
++	return ret;
++}
++
++/* Any write releases the pre-roll buffer (it is 3 MB per frame of a 32 MB system): the userspace
++ * pre-roll encoder and the snapshot persister have read what they need by then.  Injection into
++ * the first ch0 DQBUF is disabled first, and the buffer is only freed after a short grace period
++ * so a copy that already started can finish. */
++static ssize_t t23_fs_preroll_write(struct file *file, const char __user *buf, size_t n, loff_t *ppos)
++{
++	void *b;
++
++	mutex_lock(&t23_fs_snap_lock);
++	t23_fs_snap_injected = 1;
++	b = t23_fs_snap_buf;
++	t23_fs_snap_buf = NULL;
++	t23_fs_preroll_count = 0;
++	mutex_unlock(&t23_fs_snap_lock);
++	if (b) {
++		msleep(50);
++		vfree(b);
++		printk(KERN_NOTICE "t23: fast_start: pre-roll buffer released\n");
++	}
+ 	return n;
+ }
+ static const struct file_operations t23_fs_preroll_fops = {
+ 	.owner = THIS_MODULE,
+ 	.read = t23_fs_preroll_read,
++	.write = t23_fs_preroll_write,
+ };
+ 
+ static ssize_t t23_fs_snap_read(struct file *file, char __user *buf, size_t n, loff_t *ppos)
+ {
+ 	uint size = t23_fs_snap_size;
++	ssize_t ret = 0;
+ 
++	mutex_lock(&t23_fs_snap_lock);
+ 	if (!t23_fs_snap_buf || !size || *ppos < 0 || *ppos >= size)
+-		return 0;
++		goto out;
+ 	if (n > size - *ppos)
+ 		n = size - *ppos;
+-	if (copy_to_user(buf, (char *)t23_fs_snap_buf + *ppos, n))
+-		return -EFAULT;
++	if (copy_to_user(buf, (char *)t23_fs_snap_buf + *ppos, n)) {
++		ret = -EFAULT;
++		goto out;
++	}
+ 	*ppos += n;
+-	return n;
++	ret = n;
++out:
++	mutex_unlock(&t23_fs_snap_lock);
++	return ret;
+ }
+ static const struct file_operations t23_fs_snap_fops = {
+ 	.owner = THIS_MODULE,
+@@ -474,7 +513,9 @@
+ 				if (slots < 1) slots = 1;
+ 				if (slots > 4) slots = 4;
+ 				if (every < 1) every = 1;
+-				snap = vmalloc((size_t)size * slots);
++				/* low memory: fall back to fewer frames rather than none */
++				while (!(snap = vmalloc((size_t)size * slots)) && slots > 1)
++					slots--;
+ 				if (snap) {
+ 					uint nrv = frame_channel_nrvbs ? (uint)frame_channel_nrvbs : 1;
+ 					uint lo = addr, hi = addr + (nrv - 1) * size;
+@@ -486,26 +527,39 @@
+ 					memcpy(snap, T23_FS_PHYS(a), size);
+ 					copied = 1;
+ 					last_seen = a;
++					/* publish frame 0 at once: userspace must not wait for the later frames */
++					mutex_lock(&t23_fs_snap_lock);
++					t23_fs_snap_buf = snap;
++					t23_fs_snap_paddr = addr;
++					t23_fs_snap_size = size;
++					t23_fs_snap_ms = jiffies_to_msecs(jiffies - t0);
++					t23_fs_preroll_count = 1;
++					t23_fs_preroll_ms = t23_fs_snap_ms;
++					mutex_unlock(&t23_fs_snap_lock);
++					/* The primed ring has nrvbs buffers and nothing returns them, so the sensor stalls
++					 * once they are full: only the first nrvbs frames can exist.  Collect the rest while
++					 * they arrive, but stop well before the streamer opens the ISP (~1.4 s of boot). */
+ 					while (copied < (uint)slots && !kthread_should_stop() &&
+-					       time_before(jiffies, t0 + 2 * HZ)) {
++					       time_before(jiffies, t0 + HZ)) {
+ 						uint a2 = lastaddr[0];
+ 
+ 						if (a2 != last_seen && a2 >= lo && a2 <= hi) {
+ 							last_seen = a2;
+ 							if (++seen % (uint)every == 0) {
++								mutex_lock(&t23_fs_snap_lock);
++								if (t23_fs_snap_buf != snap) {	/* released meanwhile */
++									mutex_unlock(&t23_fs_snap_lock);
++									break;
++								}
+ 								memcpy((char *)snap + (size_t)copied * size,
+ 								       T23_FS_PHYS(a2), size);
+ 								copied++;
++								t23_fs_preroll_count = copied;
++								mutex_unlock(&t23_fs_snap_lock);
+ 							}
+ 						}
+ 						msleep(1);
+ 					}
+-					t23_fs_snap_buf = snap;
+-					t23_fs_snap_paddr = addr;
+-					t23_fs_snap_size = size;
+-					t23_fs_snap_ms = jiffies_to_msecs(jiffies - t0);
+-					t23_fs_preroll_count = copied;
+-					t23_fs_preroll_ms = t23_fs_snap_ms;
+ 					printk(KERN_NOTICE "t23: fast_start: pre-roll %u/%d frames (every %d, ring 0x%08x..0x%08x) at %u ms after load\n",
+ 					       copied, slots, every, lo, hi, t23_fs_snap_ms);
+ 				} else {
+@@ -531,7 +585,7 @@
+ 		t23_fs_snap_proc = proc_create_data("tx_isp_snapshot", 0444, NULL,
+ 						    &t23_fs_snap_fops, NULL);
+ 	if (!t23_fs_preroll_proc)
+-		t23_fs_preroll_proc = proc_create_data("tx_isp_preroll", 0444, NULL,
++		t23_fs_preroll_proc = proc_create_data("tx_isp_preroll", 0644, NULL,
+ 						       &t23_fs_preroll_fops, NULL);
+ 	t = kthread_run(t23_fs_thread, NULL, "t23_fast_start");
+ 	if (IS_ERR(t)) {

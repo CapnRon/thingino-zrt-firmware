@@ -1,14 +1,16 @@
 --- a/rmr/rmr_main.c
 +++ b/rmr/rmr_main.c
-@@ -1191,6 +1191,58 @@
+@@ -1191,6 +1191,100 @@
  	return true;
  }
  
-+/* ZRT fast start: open the first segment with the pre-AE key frame the kernel captured at
-+ * ~0.35 s and zrt-preroll encoded before rvd started (recording.preroll_file, Annex B,
-+ * SPS+PPS+IDR from the same encoder settings as the live stream). It becomes sample 0
-+ * (dts 0); the live timeline is shifted so the first live frame follows one frame later. */
-+#define PREROLL_MAX_BYTES (4u * 1024 * 1024)
++/* ZRT fast start: open the first segment with the pre-AE key frame(s) the kernel captured in
++ * the first ~0.3-1 s and zrt-preroll encoded before rvd started (recording.preroll_file,
++ * Annex B: SPS+PPS+IDR, then P frames, same encoder settings as the live stream).  They
++ * become samples 0..n-1 spaced preroll_interval_ms apart (the real capture spacing); the live
++ * timeline then follows one frame after the last of them. */
++#define PREROLL_MAX_BYTES (12u * 1024 * 1024)
++#define PREROLL_MAX_AUS 8
 +#define PREROLL_FRAME_US 41667
 +static void segment_write_preroll(rmr_track_t *t, const rss_ring_slot_t *meta)
 +{
@@ -16,7 +18,8 @@
 +	uint8_t *raw = NULL, *avcc = NULL;
 +	FILE *f;
 +	long sz;
-+	int n;
++	uint32_t pos = 0, au_start = 0, n = 0;
++	int64_t last_dts = 0, step = (int64_t)(st->preroll_interval_ms ? st->preroll_interval_ms : 40) * 90;
 +
 +	if (!st->preroll_path[0] || st->preroll_done || t->codec != 0)
 +		return;
@@ -32,24 +35,63 @@
 +		return;
 +	}
 +	raw = malloc((size_t)sz);
-+	avcc = malloc((size_t)sz + 64);
-+	if (raw && avcc && fread(raw, 1, (size_t)sz, f) == (size_t)sz) {
-+		n = rmr_annexb_to_avcc(raw, (uint32_t)sz, avcc, (uint32_t)sz + 64, 0);
-+		if (n > 0) {
-+			rmr_video_sample_t vs = {
-+				.data = avcc,
-+				.size = (uint32_t)n,
-+				.dts = 0,
-+				.pts = 0,
-+				.is_key = true,
-+			};
-+			if (rmr_mux_write_video(t->mux, &vs) == 0) {
-+				t->frames_written++;
-+				t->v_ts_base = meta->timestamp - PREROLL_FRAME_US;
-+				RSS_INFO("pre-roll key frame written first (%d bytes)", n);
++	avcc = malloc((size_t)sz + 64 * PREROLL_MAX_AUS);
++	if (!raw || !avcc || fread(raw, 1, (size_t)sz, f) != (size_t)sz)
++		goto out;
++	/* split into access units: an AU ends after its slice NAL (type 1 or 5); parameter sets and
++	 * SEI in front of a slice belong to that slice's AU */
++	while (pos + 4 < (uint32_t)sz && n < PREROLL_MAX_AUS) {
++		uint32_t i = pos, nal = 0, nal_end;
++		bool found = false;
++
++		/* find the next start code from pos */
++		for (; i + 3 < (uint32_t)sz; i++)
++			if (raw[i] == 0 && raw[i + 1] == 0 && (raw[i + 2] == 1 || (raw[i + 2] == 0 && raw[i + 3] == 1))) {
++				found = true;
++				break;
 +			}
++		if (!found)
++			break;
++		nal = i + (raw[i + 2] == 1 ? 3 : 4);
++		if (nal >= (uint32_t)sz)
++			break;
++		/* the NAL runs to the next start code (or the end of the file) */
++		nal_end = nal;
++		while (nal_end + 3 < (uint32_t)sz &&
++		       !(raw[nal_end] == 0 && raw[nal_end + 1] == 0 &&
++			 (raw[nal_end + 2] == 1 || (raw[nal_end + 2] == 0 && raw[nal_end + 3] == 1))))
++			nal_end++;
++		if (nal_end + 3 >= (uint32_t)sz)
++			nal_end = (uint32_t)sz;
++		if (pos == au_start && n == 0 && i != 0 && au_start == 0)
++			au_start = i;
++		pos = nal_end;
++		if ((raw[nal] & 0x1f) == 1 || (raw[nal] & 0x1f) == 5) {
++			int len = rmr_annexb_to_avcc(raw + au_start, nal_end - au_start, avcc, (uint32_t)sz + 64, 0);
++
++			if (len > 0) {
++				rmr_video_sample_t vs = {
++					.data = avcc,
++					.size = (uint32_t)len,
++					.dts = (int64_t)n * step,
++					.pts = (int64_t)n * step,
++					.is_key = (raw[nal] & 0x1f) == 5,
++				};
++				if (rmr_mux_write_video(t->mux, &vs) == 0) {
++					t->frames_written++;
++					last_dts = vs.dts;
++					n++;
++				}
++			}
++			au_start = nal_end;
 +		}
 +	}
++	if (n) {
++		/* live frame 0 lands one frame after the last pre-roll frame */
++		t->v_ts_base = meta->timestamp - (last_dts * 1000 / 90) - PREROLL_FRAME_US;
++		RSS_INFO("pre-roll: %u frame%s written first", n, n == 1 ? "" : "s");
++	}
++out:
 +	fclose(f);
 +	free(raw);
 +	free(avcc);
@@ -59,7 +101,7 @@
  static void track_write_segment(rmr_track_t *t, const rss_ring_slot_t *meta,
  				const uint8_t *mux_data, uint32_t mux_len)
  {
-@@ -1242,6 +1294,7 @@
+@@ -1242,6 +1336,7 @@
  		t->a_ts_base = -1;
  		t->frames_written = 0;
  		t->bytes_written = 0;
@@ -67,7 +109,7 @@
  	}
  
  	/* DTS from ring timestamp */
-@@ -1726,6 +1779,13 @@
+@@ -1726,6 +1821,14 @@
  		    rss_config_get_int(dctx.cfg, "timelapse", "file_frames", 0));
  	st.audio_enabled = rss_config_get_bool(dctx.cfg, "recording", "audio", true);
  	st.sei_timecode = rss_config_get_bool(dctx.cfg, "recording", "sei_timecode", true);
@@ -75,6 +117,7 @@
 +		const char *pf = rss_config_get_str(dctx.cfg, "recording", "preroll_file", "");
 +
 +		snprintf(st.preroll_path, sizeof(st.preroll_path), "%s", pf ? pf : "");
++		st.preroll_interval_ms = (uint32_t)rss_config_get_int(dctx.cfg, "recording", "preroll_interval_ms", 40);
 +		st.preroll_w = (uint32_t)rss_config_get_int(dctx.cfg, "recording", "preroll_width", 0);
 +		st.preroll_h = (uint32_t)rss_config_get_int(dctx.cfg, "recording", "preroll_height", 0);
 +	}
@@ -83,13 +126,14 @@
  	int buffer_kb = rss_config_get_int(dctx.cfg, "recording", "write_buffer_kb", 1024);
 --- a/rmr/rmr.h
 +++ b/rmr/rmr.h
-@@ -119,6 +119,9 @@
+@@ -119,6 +119,10 @@
  	int mode;	   /* RMR_MODE_* */
  	bool sei_timecode; /* embed ST 0604 UTC SEI per frame */
  	bool gps;	   /* embed rtd telematics records */
 +	char preroll_path[256]; /* ZRT: Annex B key frame to open the first segment with */
 +	bool preroll_done;	/* one attempt per rmr run */
 +	uint32_t preroll_w, preroll_h; /* expected track size (0 = unchecked) */
++	uint32_t preroll_interval_ms; /* spacing of the pre-roll frames */
  
  	/* Provenance signing: one key, one chain per file */
  	bool sign_enabled;
