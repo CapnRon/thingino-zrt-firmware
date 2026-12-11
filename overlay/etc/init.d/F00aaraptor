@@ -19,10 +19,10 @@ case "$1" in
 		[ -n "$NFR" ] && [ "$NFR" -ge 1 ] 2>/dev/null || NFR=1
 		[ -n "$EVERY" ] && [ "$EVERY" -ge 1 ] 2>/dev/null || EVERY=8
 		if [ -x /usr/bin/zrt-preroll ] && [ -r /proc/tx_isp_snapshot ]; then
-			if /usr/bin/zrt-preroll -q 30 -n "$NFR" -d $((EVERY * 40000)) -o "$PRE.part" >"$RAMDIR/preroll.log" 2>&1 && [ -s "$PRE.part" ]; then
+			if /usr/bin/zrt-preroll -q 30 -n "$NFR" -d $((EVERY * 40000)) -o "$PRE.part" >>"$RAMDIR/preroll.log" 2>&1 && [ -s "$PRE.part" ]; then
 				mv "$PRE.part" "$PRE"; klog "preroll encoded ($NFR frames)"
 			else
-				rm -f "$PRE.part"; klog "preroll failed"
+				rm -f "$PRE.part"; klog "preroll failed (n=$NFR every=$EVERY): $(tail -n 4 "$RAMDIR/preroll.log" | tr '\n' '|' | cut -c1-300)"
 			fi
 		fi
 		# persist the raw first frame and release the kernel's pre-roll buffer (3 MB per frame)
