@@ -99,6 +99,11 @@ start_daemon() {
 		printf "  %-4s disabled\n" "$name"
 		return
 	fi
+	# F00storage found no usable card: recording stays off until it clears this flag
+	if [ "$name" = rmr ] && [ -e /run/zrt-storage-degraded ]; then
+		printf "  %-4s skipped (no usable storage card)\n" "$name"
+		return
+	fi
 	if [ $# -gt 0 ]; then
 		env "$@" start-stop-daemon -S -b -x /usr/bin/$name -- -c "$CONF"
 	else
@@ -209,7 +214,9 @@ start() {
 		exit 1
 	fi
 
-	start_daemon rad $(daemon_env rad)
+	# rad (audio) disabled on this ZRT test image: its start crashes the kernel on
+	# first boot after a flash (audio module); audio is not needed for fast-start work.
+	#start_daemon rad $(daemon_env rad)
 	start_daemon rtd
 	# external cameras fill sN_* rings before the consumers open them
 	start_daemon rcd
@@ -268,6 +275,11 @@ watch() {
 		keep=""
 		for d in $watched; do
 			if ! pidof "$d" >/dev/null; then
+				# F00storage stopped recording on purpose (no usable card): do not revive rmr
+				if [ "$d" = rmr ] && [ -e /run/zrt-storage-degraded ]; then
+					keep="$keep $d"
+					continue
+				fi
 				if crash_loop "$d"; then
 					logger -t raptor "$d keeps dying, giving up"
 					continue

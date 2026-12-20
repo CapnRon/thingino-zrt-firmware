@@ -10,10 +10,20 @@ log() {
 }
 
 start() {
+	# inittab runs this right after F00aaraptor (card init takes ~2 s, so start it as early as the
+	# CPU is free); rcF runs it again in sorted order, which must then be a no-op.
+	[ -e /run/f00mmc.done ] && return 0
+	mkdir -p /run
+	: > /run/f00mmc.done
 	grep -q ' /dev ' /proc/mounts || mount -t devtmpfs devtmpfs /dev 2>/dev/null
 	log "loading jzmmc"
 	modprobe jzmmc cd_gpio_pin=61 2>/dev/null || true
 	modprobe mmc_block 2>/dev/null || true
+	# F00storage mounts the card before S09mmc/automount would load these; without them its
+	# first mount attempts all fail ("No such file") and the card mounts ~20 s late.
+	modprobe vfat 2>/dev/null || true
+	modprobe exfat 2>/dev/null || true
+	log "fs: $(grep -E 'vfat|exfat' /proc/filesystems | awk '{print $NF}' | tr '\n' ' ')"
 	log "done"
 }
 

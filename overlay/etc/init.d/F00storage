@@ -1,13 +1,40 @@
 #!/bin/sh
-# F00storage -- mount the recording card and start rmr before rcS networking.
-# If no card is present (or it never mounts), the system must stay up and
-# record to RAM only, with a clear diagnostic trail.
+# F00storage -- card-first storage for the recording camera.
+#
+# Policy: a card is EXPECTED.  rvd and the RAM rmr (F00aaraptor) start before the card exists, so
+# their first segment (with the kernel pre-roll) is staged in RAM; as soon as the card mounts and
+# passes a write probe the staged clips are copied onto it and rmr continues on the card.
+#
+# If the card is missing, will not mount, or stops accepting writes, storage is DEGRADED: rmr is
+# stopped, the staged RAM clips and pre-roll are dropped (nothing is recorded), and the system keeps
+# running with live view only.  Recovery is automatic when a working card appears.  RAM staging is
+# bounded (time and size) because tmpfs is not reclaimable and the camera has ~38 MB in total; the
+# old unbounded RAM recording ended in the oom-killer and a watchdog reset loop.
+#
+# State is in /run/zrt-storage.state: staging | sd-ok | degraded.
 
-MNT=/mnt/mmcblk0p1
+MNT=${F00_MNT:-/mnt/mmcblk0p1}
 CONF=/etc/raptor.conf
 RAMCONF=/var/run/rss/raptor-ram.conf
+RAMDIR=/dev/shm/raptor
 LOG=/var/log/boot-timing.log
+STATE=/run/zrt-storage.state
+PIDF=/run/f00storage.pid
+# While present, S31raptor (start path and its 5 s watch loop) must not (re)start rmr.
+NOREC=/run/zrt-storage-degraded
 CD_GPIO=61
+
+# Tunables (the F00_* environment overrides exist for bench tests only).
+DEVS=${F00_DEVS:-"/dev/mmcblk0p1 /dev/mmcblk1p1"}
+MOUNT_WAIT_DS=${F00_MOUNT_WAIT_DS:-50}     # boot waits at most 5 s (0.1 s steps) for the card
+STAGE_MAX_S=${F00_STAGE_MAX_S:-15}         # then RAM staging is dropped after 15 s in total ...
+STAGE_MAX_KB=${F00_STAGE_MAX_KB:-6144}     # ... or at 6 MB, whichever comes first
+HEALTH_S=${F00_HEALTH_S:-10}               # card write probe period while recording
+RETRY_S=${F00_RETRY_S:-3}                  # card poll period while degraded
+HEALTH_FAILS=2                             # consecutive bad probes before degrading
+
+LASTMSG=""
+WHY=""
 
 log() {
 	mkdir -p /var/log
@@ -15,11 +42,22 @@ log() {
 	echo "f00storage: $*" >> "$LOG"
 }
 
+# Log a message only when it differs from the previous one (poll loops would otherwise spam).
+logc() {
+	[ "$1" = "$LASTMSG" ] && return 0
+	LASTMSG=$1
+	log "$1"
+}
+
 # Visible failure line: console + log.
 fail() {
 	echo "f00storage: $*" >&2
 	log "$*"
 }
+
+setstate() { echo "$1" > "$STATE"; }
+getstate() { cat "$STATE" 2>/dev/null; }
+ram_kb() { du -sk "$RAMDIR" 2>/dev/null | cut -f1; }
 
 cd_state() {
 	out=""
@@ -47,24 +85,76 @@ blk_state() {
 diag() {
 	log "diag: uptime=$(cut -d' ' -f1 /proc/uptime)s cd${CD_GPIO}=$(cd_state) mmc_hosts=[$(mmc_state)] block=[$(blk_state)]"
 	log "diag: mounts=[$(grep -E 'mmcblk|/mnt' /proc/mounts | tr '\n' ';')]"
-	log "diag: rmr=$(pidof rmr 2>/dev/null || echo stopped) shm=$(du -sk /dev/shm/raptor 2>/dev/null | cut -f1)KB"
+	log "diag: rmr=$(pidof rmr 2>/dev/null || echo stopped) shm=$(ram_kb)KB state=$(getstate)"
 	dmesg | grep -iE 'mmc|jzmmc|sdio' | tail -6 | while read -r l; do
 		log "diag: kern: $l"
 	done
 }
 
+is_mounted() { grep -q " $MNT " /proc/mounts; }
+
+# mounted read-write?
+card_rw() {
+	awk -v m="$MNT" '$2 == m { n = split($4, o, ","); for (i = 1; i <= n; i++) if (o[i] == "rw") ok = 1 } END { exit !ok }' /proc/mounts
+}
+
+# A card that mounts can still refuse writes (read-only, full, worn out, half-ejected); a write
+# that blocks on a dying card must not wedge the supervisor, hence the timeout.
+probe_write() {
+	timeout 5 sh -c "dd if=/dev/zero of='$MNT/.zrt-probe' bs=4096 count=1 2>/dev/null && sync && rm -f '$MNT/.zrt-probe'" 2>/dev/null
+}
+
+# mdev owns hotplug mounting: on the card's "add" event /lib/mdev/automount umounts the mount point
+# (killing anything using it), runs fsck, then mounts.  A mount made while that runs is torn down
+# under us (and our users killed), so let it finish; mount here only if mdev has not produced a mount
+# AUTOMOUNT_GRACE_DS after the block device appeared (automount failed or never ran).
+AUTOMOUNT_GRACE_DS=${F00_GRACE_DS:-20}
+SEEN=""
+
+now_ds() { awk '{printf "%d", $1 * 10}' /proc/uptime; }
+automount_busy() { ps 2>/dev/null | grep -q '[m]dev/automount'; }
+
 try_mount() {
-	for dev in /dev/mmcblk0p1 /dev/mmcblk1p1; do
+	have=""
+	for dev in $DEVS; do
+		[ -b "$dev" ] && have=1
+	done
+	if [ -z "$have" ]; then
+		SEEN=""
+		return 1
+	fi
+	[ -n "$SEEN" ] || SEEN=$(now_ds)
+	if automount_busy; then
+		logc "waiting for mdev automount"
+		return 1
+	fi
+	if [ $(($(now_ds) - SEEN)) -lt "$AUTOMOUNT_GRACE_DS" ]; then
+		return 1
+	fi
+	for dev in $DEVS; do
 		[ -b "$dev" ] || continue
 		for fstype in exfat vfat; do
+			grep -qw "$fstype" /proc/filesystems || modprobe "$fstype" 2>/dev/null
 			if mount -t "$fstype" -o rw,noatime "$dev" "$MNT" 2>/tmp/.f00storage.mnt; then
-				log "mounted $dev ($fstype) at $MNT"
+				logc "mounted $dev ($fstype) at $MNT (mdev did not)"
 				return 0
 			fi
 			err=$(cat /tmp/.f00storage.mnt 2>/dev/null | tr '\n' ' ')
-			log "mount $dev ($fstype) failed: ${err:-no error text}"
+			logc "mount $dev ($fstype) failed: ${err:-no error text}"
 		done
 	done
+	return 1
+}
+
+# Mounted (mounting it if needed) AND writable.
+card_ready() {
+	is_mounted || try_mount || return 1
+	if probe_write; then
+		return 0
+	fi
+	logc "card mounted but a test write failed ($(grep " $MNT " /proc/mounts | cut -d' ' -f3-4))"
+	# not recording on it: do not hold a bad card mounted while waiting for a good one
+	[ "$(getstate)" = "sd-ok" ] || umount -l "$MNT" 2>/dev/null
 	return 1
 }
 
@@ -78,87 +168,149 @@ preserve_snapshots() {
 	done
 }
 
-migrate() {
-	mkdir -p "$MNT/raptor"
-	# Move the pre-SD RAM segment onto the card, then continue on SD.
-	if pidof rmr >/dev/null 2>&1; then
-		killall rmr 2>/dev/null || true
-		j=0
-		while pidof rmr >/dev/null 2>&1 && [ "$j" -lt 30 ]; do
-			sleep 0.1
-			j=$((j + 1))
-		done
-		pidof rmr >/dev/null 2>&1 && killall -9 rmr 2>/dev/null || true
-		if [ -d /dev/shm/raptor ]; then
-			cp -a /dev/shm/raptor/. "$MNT/raptor/" 2>/dev/null || true
+stop_rmr() {
+	pidof rmr >/dev/null 2>&1 || return 0
+	killall rmr 2>/dev/null || true
+	j=0
+	while pidof rmr >/dev/null 2>&1 && [ "$j" -lt 30 ]; do
+		sleep 0.1
+		j=$((j + 1))
+	done
+	pidof rmr >/dev/null 2>&1 && killall -9 rmr 2>/dev/null || true
+	return 0
+}
+
+start_rmr_sd() {
+	TZ=UTC start-stop-daemon -S -b -x /usr/bin/rmr -- -c "$CONF"
+	log "rmr SD started"
+}
+
+# Copy the RAM-staged clips (pre-roll first segment, snapshot) to the card and continue on it.
+migrate_and_record() {
+	mkdir -p "$MNT/raptor" 2>/dev/null || { log "cannot create $MNT/raptor"; return 1; }
+	: > "$NOREC"	# keep the S31raptor watcher from reviving rmr while the copy runs
+	stop_rmr
+	if [ -d "$RAMDIR" ] && [ -n "$(ls -A "$RAMDIR" 2>/dev/null)" ]; then
+		if cp -a "$RAMDIR/." "$MNT/raptor/" 2>/dev/null; then
 			sync
 			preserve_snapshots
+			log "RAM segment migrated"
+		else
+			log "copying RAM clips to the card FAILED"
+			return 1
 		fi
-		log "RAM segment migrated"
 	fi
-	if ! pidof rmr >/dev/null 2>&1; then
-		TZ=UTC start-stop-daemon -S -b -x /usr/bin/rmr -- -c "$CONF"
-		log "rmr SD started"
-	fi
+	rm -f "$NOREC"
+	start_rmr_sd
+	setstate sd-ok
+	LASTMSG=""
+	log "storage ok: recording to $MNT"
+	return 0
+}
+
+# No usable card: stop recording, drop the RAM-staged clips and pre-roll, keep live view up.
+degrade() {
+	reason=$1
+	: > "$NOREC"
+	stop_rmr
+	dropped=$(ram_kb)
+	# everything except the small logs (preroll.log is the only record of how the pre-roll went)
+	for f in "$RAMDIR"/* "$RAMDIR"/.[!.]*; do
+		[ -e "$f" ] || continue
+		case "$f" in
+			*.log | */.snapshot-done) ;;
+			*) rm -rf "$f" ;;
+		esac
+	done
+	is_mounted && umount -l "$MNT" 2>/dev/null
+	setstate degraded
+	LASTMSG=""
+	fail "STORAGE DEGRADED: $reason. Recording stopped, ${dropped:-0}KB of RAM clips dropped, live view only. Polling for a working card."
+	diag
+}
+
+# Card health while recording: mounted, writable, accepting a write.
+health_check() {
+	is_mounted || { WHY="card no longer mounted (removed?)"; return 1; }
+	card_rw || { WHY="card remounted read-only (write errors)"; return 1; }
+	probe_write || { WHY="card write probe failed or timed out"; return 1; }
+	return 0
+}
+
+supervise() {
+	t=$MOUNT_WAIT_S
+	hf=0
+	while :; do
+		case "$(getstate)" in
+		sd-ok)
+			sleep "$HEALTH_S"
+			if health_check; then
+				hf=0
+			else
+				hf=$((hf + 1))
+				log "health check failed ($hf/$HEALTH_FAILS): $WHY"
+				if [ "$hf" -ge "$HEALTH_FAILS" ]; then
+					degrade "$WHY"
+					hf=0
+				fi
+			fi
+			;;
+		staging)
+			sleep 1
+			t=$((t + 1))
+			kb=$(ram_kb)
+			if card_ready; then
+				migrate_and_record || degrade "could not move the RAM clips to the card"
+			elif [ "$t" -ge "$STAGE_MAX_S" ]; then
+				degrade "no usable card after ${t}s"
+			elif [ "${kb:-0}" -ge "$STAGE_MAX_KB" ]; then
+				degrade "RAM staging reached ${kb}KB without a usable card"
+			fi
+			;;
+		*)
+			sleep "$RETRY_S"
+			if card_ready; then
+				log "card recovered"
+				migrate_and_record || degrade "could not start recording on the recovered card"
+			fi
+			;;
+		esac
+	done
 }
 
 start() {
+	if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null; then
+		log "already running (pid $(cat "$PIDF"))"
+		return 0
+	fi
 	mkdir -p "$MNT"
+	setstate staging
 
 	i=0
-	while [ "$i" -lt 50 ]; do
-		if grep -q " $MNT " /proc/mounts; then
-			break
-		fi
-		try_mount
+	while [ "$i" -lt "$MOUNT_WAIT_DS" ]; do
+		card_ready && break
 		usleep 100000
 		i=$((i + 1))
 	done
+	MOUNT_WAIT_S=$((i / 10))
 
-	if grep -q " $MNT " /proc/mounts; then
-		migrate
-		return 0
-	fi
-
-	# No card within the boot window: keep running on RAM only.  Say so
-	# loudly and keep a diagnostic snapshot so a missing card is never a
-	# silent condition.
-	if pidof rmr >/dev/null 2>&1; then
-		mode="rmr RAM running"
-	elif [ -f "$RAMCONF" ]; then
-		TZ=UTC start-stop-daemon -S -b -x /usr/bin/rmr -- -c "$RAMCONF" 2>/dev/null
-		mode="rmr RAM restarted"
+	if is_mounted && card_rw && migrate_and_record; then
+		:
+	elif is_mounted && card_rw; then
+		degrade "could not move the RAM clips to the card"
 	else
-		mode="rmr not running"
-	fi
-	fail "SD CARD ABSENT: no /dev/mmcblk* mounted after 5s; cd${CD_GPIO}=$(cd_state) mmc=[$(mmc_state)] block=[$(blk_state)]; falling back to RAM-only ($mode). Migration watcher retries every 1s."
-	diag
-
-	# The card can be detected long after rcF (jzmmc/card init or a card
-	# inserted later). Watch for it and migrate the RAM MP4s then.
-	(
-		k=0
-		last=""
-		while [ "$k" -lt 600 ]; do
-			if grep -q " $MNT " /proc/mounts; then
-				log "SD appeared; migrating RAM"
-				migrate
-				exit 0
-			fi
-			try_mount && { log "SD mounted by watcher"; migrate; exit 0; }
-			state="cd${CD_GPIO}=$(cd_state) block=[$(blk_state)]"
-			if [ "$state" != "$last" ]; then
-				log "sdwatch: absent ($state), retry $k/600"
-				last="$state"
-			elif [ $((k % 30)) -eq 0 ]; then
-				log "sdwatch: still absent ($state), retry $k/600"
-			fi
-			sleep 1
-			k=$((k + 1))
-		done
-		fail "SD CARD NEVER APPEARED after 10 min; staying RAM-only. $( [ -d /dev/shm/raptor ] && echo 'RAM segments preserved.' )"
+		fail "SD CARD NOT READY after ${MOUNT_WAIT_S}s: cd${CD_GPIO}=$(cd_state) mmc=[$(mmc_state)] block=[$(blk_state)]. RAM staging until the card is usable (dropped after ${STAGE_MAX_S}s or ${STAGE_MAX_KB}KB)."
 		diag
-	) &
+	fi
+
+	supervise &
+	echo $! > "$PIDF"
+}
+
+stop() {
+	[ -f "$PIDF" ] && kill "$(cat "$PIDF" 2>/dev/null)" 2>/dev/null
+	rm -f "$PIDF"
+	killall rmr 2>/dev/null || true
 }
 
 case "$1" in
@@ -166,10 +318,10 @@ case "$1" in
 		start
 		;;
 	stop)
-		killall rmr 2>/dev/null || true
+		stop
 		;;
 	restart)
-		killall rmr 2>/dev/null || true
+		stop
 		sleep 1
 		start
 		;;
