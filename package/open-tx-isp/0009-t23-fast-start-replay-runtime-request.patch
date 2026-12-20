@@ -1,0 +1,28 @@
+diff -ruN a/driver/t23/tx_isp_t23_fast_start.inc b/driver/t23/tx_isp_t23_fast_start.inc
+--- a/driver/t23/tx_isp_t23_fast_start.inc	2026-12-21 04:46:02.193357079 +0800
++++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-21 04:46:02.204507689 +0800
+@@ -86,6 +86,13 @@
+ static int t23_fs_replay_on;
+ module_param_named(preroll_replay, t23_fs_replay_on, int, 0444);
+ MODULE_PARM_DESC(preroll_replay, "fast_start: hand the pre-roll frames to the streamer through DQBUF (1) instead of /proc/tx_isp_preroll");
++/* Run-time request for replay, latched into preroll_replay when the pre-roll capture starts (after
++ * zrt-init has mounted the data partition and can read a flag there); writes after that are ignored.
++ * Lets one image A/B replay without reflashing.  preroll_replay stays the effective (read-only) value
++ * that F00aaraptor and OpenIMP read. */
++static int t23_fs_replay_req;
++module_param_named(preroll_replay_req, t23_fs_replay_req, int, 0644);
++MODULE_PARM_DESC(preroll_replay_req, "fast_start: request preroll_replay=1 before the pre-roll capture starts");
+ static uint t23_fs_pr_n;			/* stored frames, in capture order */
+ static uint t23_fs_pr_slot[T23_FS_PR_MAX];	/* slot of the k-th frame in the vmalloc buffer */
+ static uint32_t t23_fs_pr_sec[T23_FS_PR_MAX], t23_fs_pr_usec[T23_FS_PR_MAX];
+@@ -767,6 +774,10 @@
+ 				int every = t23_fs_preroll_every;
+ 				void *snap;
+ 
++				if (t23_fs_replay_req && !t23_fs_replay_on) {
++					t23_fs_replay_on = 1;
++					printk(KERN_NOTICE "t23: fast_start: pre-roll replay requested at run time\n");
++				}
+ 				if (slots < 1) slots = 1;
+ 				if (slots > (t23_fs_replay_on ? T23_FS_PR_MAX : 4)) slots = t23_fs_replay_on ? T23_FS_PR_MAX : 4;
+ 				if (every < 1) every = 1;

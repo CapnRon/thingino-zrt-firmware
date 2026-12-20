@@ -94,6 +94,11 @@ if ! mount -t jffs2 -o noatime /dev/$datblk /overlay 2>/dev/null; then
 fi
 
 ks "jffs2 mounted"
+# A/B switch for the pre-roll replay (open-tx-isp 0009): /etc/zrt-replay on the data partition asks the
+# kernel to replay the pre-roll through rvd instead of zrt-preroll.  Latched when the capture starts.
+if [ -e /overlay/root/etc/zrt-replay ] && [ -w /sys/module/tx_isp_t23/parameters/preroll_replay_req ]; then
+	echo 1 > /sys/module/tx_isp_t23/parameters/preroll_replay_req && ks "replay requested"
+fi
 mkdir -p /overlay/root /overlay/work
 
 if grep -q overlayfs /proc/filesystems; then

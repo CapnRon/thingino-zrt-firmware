@@ -18,6 +18,8 @@
 #include <stdint.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <stdarg.h>
 
 #include <imp/imp_common.h>
 #include <imp/imp_encoder.h>
@@ -27,6 +29,26 @@ static double now_ms(void)
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1000.0 + t.tv_nsec / 1e6;
+}
+
+/* boot-timing stamps in the kernel log (printk timestamps them) */
+static void ks(const char *fmt, ...)
+{
+    char b[96];
+    va_list ap;
+    int n, fd = open("/dev/kmsg", O_WRONLY);
+
+    if (fd < 0)
+        return;
+    n = snprintf(b, sizeof(b), "zrt-preroll: ");
+    va_start(ap, fmt);
+    n += vsnprintf(b + n, sizeof(b) - n - 1, fmt, ap);
+    va_end(ap);
+    if (n > (int)sizeof(b) - 2)
+        n = sizeof(b) - 2;
+    b[n++] = '\n';
+    if (write(fd, b, n) < 0) { /* best effort */ }
+    close(fd);
 }
 
 static long meminfo_kb(const char *key)
@@ -66,6 +88,7 @@ int main(int argc, char **argv)
     long free0, free1;
     int rc;
 
+    ks("main");
     while ((opt = getopt(argc, argv, "i:o:q:w:h:t:n:d:")) != -1) {
         switch (opt) {
         case 'i': in_path = optarg; in_set = 1; break;
@@ -90,6 +113,7 @@ int main(int argc, char **argv)
     free0 = meminfo_kb("MemFree:");
 
     vbm = IMP_Encoder_VbmAlloc(size, 4096);
+    ks("vbm alloc done");
     if (!vbm) {
         fprintf(stderr, "VbmAlloc(%u) failed\n", size);
         return 1;
@@ -120,6 +144,7 @@ int main(int argc, char **argv)
         rc = IMP_Encoder_YuvInit(&enc, w, h, &in);
         t1 = now_ms();
         fprintf(stderr, "YuvInit %dx%d qp=%d rc=%d (%.1f ms)\n", w, h, qp, rc, t1 - t0);
+        ks("yuv init done rc=%d", rc);
         if (rc)
             return 1;
         out = malloc(out_cap);
@@ -146,6 +171,7 @@ int main(int argc, char **argv)
             /* The kernel snapshot is in the frame-channel layout (chroma after w * 16-aligned h
              * luma rows).  YuvEncode wants PACKED NV12 for heights that are not a multiple of 16
              * (chroma right after w * h luma bytes) and re-aligns it itself. */
+            ks("frame %d read", fi);
             if (ah != (uint32_t)h)
                 memmove((uint8_t *)vbm + (size_t)w * h, (uint8_t *)vbm + (size_t)w * ah, (size_t)w * h / 2u);
 
@@ -163,6 +189,7 @@ int main(int argc, char **argv)
             rc = IMP_Encoder_YuvEncode(enc, frame, &eo);
             t2 = now_ms();
             fprintf(stderr, "frame %d YuvEncode rc=%d len=%u (%.1f ms)\n", fi, rc, eo.outLen, t2 - t1);
+            ks("frame %d encoded rc=%d", fi, rc);
             if (rc)
                 break;
             fwrite(out, 1, eo.outLen, of);
@@ -175,7 +202,9 @@ int main(int argc, char **argv)
     }
     free1 = meminfo_kb("MemFree:");
     fprintf(stderr, "MemFree kB: before %ld after %ld (delta %ld)\n", free0, free1, free0 - free1);
+    ks("file written, tearing down");
     IMP_Encoder_YuvExit(enc);
     IMP_Encoder_VbmFree(vbm);
+    ks("exit");
     return rc ? 1 : 0;
 }
