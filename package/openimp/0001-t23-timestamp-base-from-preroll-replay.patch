@@ -1,0 +1,58 @@
+From: CapnRon <capnron@users.noreply.github.com>
+Subject: t23: take the timestamp base from the kernel pre-roll replay
+
+The fast-start replay hands frames to the first DQBUFs with their real capture
+times, which predate IMP_System_Init. OpenIMP_P0_NormalizeMonotonicTimeStamp
+returns -1 for a time before the base and the caller then stamps the frame with
+now, which squeezed the replayed frames together. Rebase to one frame before the
+first replayed frame (preroll_t0_us) when the kernel reports one.
+
+---
+--- a/src/t40/openimp_p0.c	2026-12-20 21:53:22.204771643 +0800
++++ b/src/t40/openimp_p0.c	2026-12-20 21:53:22.215945038 +0800
+@@ -361,6 +361,30 @@
+     state.initialized_roots &= ~bit;
+ }
+ 
++#if defined(PLATFORM_T23)
++/*
++ * ZRT pre-roll replay: the kernel hands the frames it captured before this process existed to the
++ * first DQBUFs, stamped with their real (earlier) capture times.  Take the timestamp base from the
++ * first of them (one frame period earlier, so its stamp is not 0), otherwise those frames fall before
++ * the base and are stamped with "now".  /sys/module/tx_isp_t23/parameters/preroll_t0_us is the raw
++ * monotonic time of frame 0 in microseconds, 0 or missing without a replay.
++ */
++static uint64_t zrt_preroll_base_us(uint64_t now)
++{
++    unsigned long long t0 = 0;
++    FILE *f = fopen("/sys/module/tx_isp_t23/parameters/preroll_t0_us", "r");
++
++    if (!f)
++        return 0;
++    if (fscanf(f, "%llu", &t0) != 1)
++        t0 = 0;
++    fclose(f);
++    if (t0 <= 40000ull || t0 >= now || now - t0 > 60000000ull)
++        return 0;
++    return t0 - 40000ull;
++}
++#endif
++
+ int IMP_System_Init(void)
+ {
+     int root;
+@@ -385,6 +409,14 @@
+         return -1;
+     }
+     state.timestamp_base_us = now;
++#if defined(PLATFORM_T23)
++    {
++        uint64_t zrt_base = zrt_preroll_base_us(now);
++
++        if (zrt_base)
++            state.timestamp_base_us = zrt_base;
++    }
++#endif
+     for (root = 0; root < OPENIMP_ROOT_COUNT; root++) {
+         if (openimp_startup_trace_enabled()) {
+             char message[64];
