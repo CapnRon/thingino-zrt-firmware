@@ -1,0 +1,22 @@
+diff -ruN a/rmr/rmr_main.c b/rmr/rmr_main.c
+--- a/rmr/rmr_main.c	2026-12-21 05:32:42.333239296 +0800
++++ b/rmr/rmr_main.c	2026-12-21 05:32:42.356919283 +0800
+@@ -1878,11 +1878,15 @@
+ 	/* The first stream is required at startup; the others attach when
+ 	 * their producers appear. */
+ 	rmr_track_t *t0 = &st.tracks[0];
+-	for (int attempt = 0; attempt < 30 && *st.running; attempt++) {
++	/* ZRT fast start: rmr is launched right behind rvd, before rvd has
++	 * created its ring. Poll every 20 ms (same 30 s budget) instead of
++	 * sleeping a whole second, so the first key frame is not missed. */
++	for (int attempt = 0; attempt < 1500 && *st.running; attempt++) {
+ 		if (track_attach(&st, t0) == 0)
+ 			break;
+-		RSS_DEBUG("waiting for %s ring...", t0->ring_name);
+-		sleep(1);
++		if (attempt % 50 == 0)
++			RSS_DEBUG("waiting for %s ring...", t0->ring_name);
++		usleep(20000);
+ 	}
+ 	if (!t0->ring) {
+ 		RSS_FATAL("video ring not available");

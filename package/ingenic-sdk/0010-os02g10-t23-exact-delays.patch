@@ -1,0 +1,49 @@
+diff -ruN a/3.10.14/sensor-src/t23/os02g10.c b/3.10.14/sensor-src/t23/os02g10.c
+--- a/3.10.14/sensor-src/t23/os02g10.c	2026-12-21 05:09:14.173132695 +0800
++++ b/3.10.14/sensor-src/t23/os02g10.c	2026-12-21 05:09:14.185205358 +0800
+@@ -42,6 +42,9 @@
+ // ============================================================================
+ #define SENSOR_REG_END 0xff
+ #define SENSOR_REG_DELAY 0xfe
++#include <linux/delay.h>
++/* ZRT fast start: exact delays (CONFIG_HZ=100 rounds msleep(5) up to ~20 ms); hrtimer based */
++#define zrt_sleep_ms(ms) usleep_range((ms) * 1000, (ms) * 1000 + 500)
+ 
+ // ============================================================================
+ // TIMING AND PERFORMANCE
+@@ -444,7 +447,7 @@
+ 	int ret;
+ 	while (vals->reg_num != SENSOR_REG_END) {
+ 		if (vals->reg_num == SENSOR_REG_DELAY) {
+-			private_msleep(vals->value);
++			zrt_sleep_ms(vals->value);
+ 		} else {
+ 			ret = sensor_write(sd, vals->reg_num, vals->value);
+ 			if (ret < 0)
+@@ -693,11 +696,11 @@
+ 		ret = private_gpio_request(reset_gpio,"sensor_reset");
+ 		if (!ret) {
+ 			private_gpio_direction_output(reset_gpio, 1);
+-			private_msleep(5);
++			zrt_sleep_ms(5);
+ 			private_gpio_direction_output(reset_gpio, 0);
+-			private_msleep(20);
++			zrt_sleep_ms(20);
+ 			private_gpio_direction_output(reset_gpio, 1);
+-			private_msleep(20);
++			zrt_sleep_ms(20);
+ 		} else {
+ 			ISP_ERROR("gpio request fail %d\n",reset_gpio);
+ 		}
+@@ -706,9 +709,9 @@
+ 		ret = private_gpio_request(pwdn_gpio,"sensor_pwdn");
+ 		if (!ret) {
+ 			private_gpio_direction_output(pwdn_gpio, 0);
+-			private_msleep(10);
++			zrt_sleep_ms(10);
+ 			private_gpio_direction_output(pwdn_gpio, 1);
+-			private_msleep(10);
++			zrt_sleep_ms(10);
+ 		} else {
+ 			ISP_ERROR("gpio request fail %d\n",pwdn_gpio);
+ 		}

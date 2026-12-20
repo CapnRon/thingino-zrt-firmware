@@ -4,7 +4,9 @@
  * unbound IMP_Encoder_Yuv* API.  Prototype for the ZRT sub-second pre-roll.
  *
  * usage: zrt-preroll [-i snapshot] [-o out.h264] [-q qp] [-w 1920] [-h 1080] [-t ts_us]
- *                    [-n frames] [-d delta_us]
+ *                    [-n frames] [-d delta_us] [-r]
+ *   -r: release the kernel pre-roll buffer (write 1 to /proc/tx_isp_preroll) as soon as the
+ *       last frame is read, so the kernel frees it while the encoder is still working.
  *   -n N: read up to N consecutive frames from the input (default /proc/tx_isp_snapshot for 1,
  *         /proc/tx_isp_preroll for N > 1); frame 0 is coded as an IDR, the rest as P frames, all
  *         appended to one Annex B file (SPS+PPS only once).
@@ -73,7 +75,7 @@ int main(int argc, char **argv)
 {
     const char *in_path = "/proc/tx_isp_snapshot";
     const char *out_path = "/tmp/preroll.h264";
-    int qp = 24, w = 1920, h = 1080, opt, nframes = 1, fi, encoded = 0, in_set = 0;
+    int qp = 24, w = 1920, h = 1080, opt, nframes = 1, fi, encoded = 0, in_set = 0, release = 0;
     long long ts = 0, dts = 40000;
     uint32_t size, got = 0;
     void *vbm;
@@ -89,7 +91,7 @@ int main(int argc, char **argv)
     int rc;
 
     ks("main");
-    while ((opt = getopt(argc, argv, "i:o:q:w:h:t:n:d:")) != -1) {
+    while ((opt = getopt(argc, argv, "i:o:q:w:h:t:n:d:r")) != -1) {
         switch (opt) {
         case 'i': in_path = optarg; in_set = 1; break;
         case 'o': out_path = optarg; break;
@@ -99,6 +101,7 @@ int main(int argc, char **argv)
         case 't': ts = atoll(optarg); break;
         case 'n': nframes = atoi(optarg); break;
         case 'd': dts = atoll(optarg); break;
+        case 'r': release = 1; break;
         default: return 2;
         }
     }
@@ -172,6 +175,19 @@ int main(int argc, char **argv)
              * luma rows).  YuvEncode wants PACKED NV12 for heights that are not a multiple of 16
              * (chroma right after w * h luma bytes) and re-aligns it itself. */
             ks("frame %d read", fi);
+            if (release && fi == nframes - 1) {
+                /* every frame is in our buffer now: let the kernel free its copy while we encode */
+                FILE *rp;
+
+                fclose(f);
+                f = NULL;
+                rp = fopen("/proc/tx_isp_preroll", "w");
+                if (rp) {
+                    fputs("1", rp);
+                    fclose(rp);
+                }
+                ks("kernel pre-roll released");
+            }
             if (ah != (uint32_t)h)
                 memmove((uint8_t *)vbm + (size_t)w * h, (uint8_t *)vbm + (size_t)w * ah, (size_t)w * h / 2u);
 
@@ -195,7 +211,8 @@ int main(int argc, char **argv)
             fwrite(out, 1, eo.outLen, of);
             encoded++;
         }
-        fclose(f);
+        if (f)
+            fclose(f);
         fclose(of);
         fprintf(stderr, "wrote %s (%d frame%s)\n", out_path, encoded, encoded == 1 ? "" : "s");
         rc = encoded ? 0 : 1;

@@ -3,59 +3,68 @@
 CONF=/etc/raptor.conf
 RAMCONF=/var/run/rss/raptor-ram.conf
 RAMDIR=/dev/shm/raptor
-klog() { echo "f00aaraptor: $* $(awk "{print \$1}" /proc/uptime)" > /dev/kmsg; }
+klog() { read -r u _ < /proc/uptime; echo "f00aaraptor: $* $u" > /dev/kmsg; }
 case "$1" in
 	start)
 		if pidof rvd >/dev/null 2>&1 && pidof rmr >/dev/null 2>&1; then klog skip; exit 0; fi
 		klog start
 		# ZRT pre-roll: encode the kernel's frozen pre-AE frames BEFORE rvd starts (rvd and this tool
-		# share the rmem window, so they must not run at the same time).  The frames were copied by
-		# the ISP driver every <preroll_every> sensor frames (25 fps) starting at the first one.
+		# share the rmem window, so they must not run at the same time).  Everything below avoids
+		# forks on the path to the rvd launch: builtins for reads, one sed, direct daemon starts.
 		PRE=$RAMDIR/preroll.h264
-		mkdir -p "$RAMDIR"
+		mkdir -p "$RAMDIR" /var/run/rss
 		rm -f "$PRE" "$PRE.part"
 		FSP=/sys/module/tx_isp_t23/parameters
-		# preroll_replay=1: the kernel hands the pre-roll frames to rvd through its first ch0 DQBUFs, so the
-		# live encoder encodes them: no wait, no zrt-preroll, no preroll_file.
-		REPLAY=$(cat $FSP/preroll_replay 2>/dev/null)
-		if [ "$REPLAY" != 1 ]; then
-			# the kernel spreads the pre-roll over ~1.5 s (recycled ring): wait (<= 3 s) for preroll_done=1
-			i=0
-			while [ "$(cat $FSP/preroll_done 2>/dev/null || echo 1)" = 0 ] && [ $i -lt 60 ]; do sleep 0.05; i=$((i+1)); done
-			[ $i -gt 0 ] && klog "preroll wait ${i}x50ms"
-			NFR=$(cat $FSP/preroll_count 2>/dev/null); EVERY=$(cat $FSP/preroll_every 2>/dev/null)
-			[ -n "$NFR" ] && [ "$NFR" -ge 1 ] 2>/dev/null || NFR=1
-			[ -n "$EVERY" ] && [ "$EVERY" -ge 1 ] 2>/dev/null || EVERY=8
-			if [ -x /usr/bin/zrt-preroll ] && [ -r /proc/tx_isp_snapshot ]; then
-				echo "f00aaraptor: zrt-preroll exec" > /dev/kmsg
-				if /usr/bin/zrt-preroll -q 30 -n "$NFR" -d $((EVERY * 40000)) -o "$PRE.part" >>"$RAMDIR/preroll.log" 2>&1 && [ -s "$PRE.part" ]; then
-					mv "$PRE.part" "$PRE"; klog "preroll encoded ($NFR frames)"
-				else
-					rm -f "$PRE.part"; klog "preroll failed (n=$NFR every=$EVERY): $(tail -n 4 "$RAMDIR/preroll.log" | tr '\n' '|' | cut -c1-300)"
-				fi
-			fi
-		fi
-		# Timing build: the raw first-frame copy of F00snap (3 MB through /proc, ~0.4 s) stays off the path to the
-		# rvd launch (PLAN-2026-12-10: F00snap must not run before/inside the rvd start path).  Without replay the
-		# kernel still needs the pre-roll buffers released (3 MB each) once zrt-preroll has encoded them.
-		[ "$REPLAY" != 1 ] && [ -w /proc/tx_isp_preroll ] && echo 1 > /proc/tx_isp_preroll 2>/dev/null
-		[ "$REPLAY" = 1 ] && klog "replay mode: no zrt-preroll"
-		klog "before rvd"
-		# F00raptor/S31raptor re-exec under flock and fork grep/awk several times; the early path needs none of it
-		# (devtmpfs, /dev/shm and /tmp are mounted by inittab before this script runs).
-		S31RAPTOR_LOCKED=1 /etc/init.d/S31raptor early >/dev/null 2>&1
-		klog "after rvd start"
-		mkdir -p "$RAMDIR" /var/run/rss
-		# one sed pass instead of cp + 2..6 sed -i (each a fork plus a temp file)
+		REPLAY=0; read -r REPLAY < $FSP/preroll_replay 2>/dev/null
+		EVERY=8; read -r EVERY < $FSP/preroll_every 2>/dev/null
+		[ "$EVERY" -ge 1 ] 2>/dev/null || EVERY=8
+		# The RAM rmr config is built while the kernel is still capturing (it only needs EVERY).
 		set -- -e "s|^[[:space:]]*#*[[:space:]]*storage_path[[:space:]]*=.*|storage_path = /dev/shm/raptor|" \
 			-e "/^\[recording\]/,/^\[webrtc\]/s|^[[:space:]]*#*[[:space:]]*max_storage_mb[[:space:]]*=.*|max_storage_mb = 8|"
-		if [ -s "$PRE" ]; then
-			set -- "$@" -e "/^\[recording\]/a preroll_file = $PRE" -e "/^\[recording\]/a preroll_width = 1920" \
-				-e "/^\[recording\]/a preroll_height = 1080" -e "/^\[recording\]/a preroll_interval_ms = $((EVERY * 40))"
+		sed "$@" "$CONF" > "$RAMCONF.base"
+		if [ "$REPLAY" != 1 ]; then
+			sed -e "/^\[recording\]/a preroll_file = $PRE" -e "/^\[recording\]/a preroll_width = 1920" \
+				-e "/^\[recording\]/a preroll_height = 1080" -e "/^\[recording\]/a preroll_interval_ms = $((EVERY * 40))" \
+				"$RAMCONF.base" > "$RAMCONF"
+		else
+			cp "$RAMCONF.base" "$RAMCONF"
 		fi
-		sed "$@" "$CONF" > "$RAMCONF"
 		klog "rmr conf ready"
-		if pidof rmr >/dev/null 2>&1; then killall rmr 2>/dev/null; sleep 0.2; fi
+		if [ "$REPLAY" != 1 ]; then
+			# wait (<= 3 s) for the kernel's preroll_done=1, polling every 10 ms
+			i=0; d=0
+			read -r d < $FSP/preroll_done 2>/dev/null || d=1
+			while [ "$d" = 0 ] && [ $i -lt 300 ]; do
+				sleep 0.01; i=$((i+1)); read -r d < $FSP/preroll_done 2>/dev/null || d=1
+			done
+			[ $i -gt 0 ] && klog "preroll wait ${i}x10ms"
+			NFR=1; read -r NFR < $FSP/preroll_count 2>/dev/null
+			[ "$NFR" -ge 1 ] 2>/dev/null || NFR=1
+			if [ -x /usr/bin/zrt-preroll ] && [ -r /proc/tx_isp_snapshot ]; then
+				echo "f00aaraptor: zrt-preroll exec" > /dev/kmsg
+				# -r: zrt-preroll frees the kernel buffer as soon as it has read the frames
+				if /usr/bin/zrt-preroll -r -q 30 -n "$NFR" -d $((EVERY * 40000)) -o "$PRE" >>"$RAMDIR/preroll.log" 2>&1 && [ -s "$PRE" ]; then
+					klog "preroll encoded ($NFR frames)"
+				else
+					rm -f "$PRE"; cp "$RAMCONF.base" "$RAMCONF"
+					klog "preroll failed (n=$NFR every=$EVERY)"
+				fi
+			fi
+			# no-op if zrt-preroll already released it; frees it if zrt-preroll failed early
+			[ -w /proc/tx_isp_preroll ] && echo 1 > /proc/tx_isp_preroll 2>/dev/null
+		else
+			klog "replay mode: no zrt-preroll"
+		fi
+		klog "before rvd"
+		# rvd directly (S31raptor early sources the whole init script and forks several helpers).  Fall
+		# back to S31raptor when the sensor is not published in /proc or a multicam stub needs LD_PRELOAD.
+		if [ -d /proc/jz/sensor ] && [ ! -f /usr/lib/libimp_multicam_stub.so ]; then
+			start-stop-daemon -S -b -x /usr/bin/rvd -- -c "$CONF"
+		else
+			S31RAPTOR_LOCKED=1 /etc/init.d/S31raptor early >/dev/null 2>&1
+		fi
+		# rmr right behind it, so it is attached to the ring before rvd's first key frame
+		pidof rmr >/dev/null 2>&1 && { killall rmr 2>/dev/null; sleep 0.2; }
 		TZ=UTC start-stop-daemon -S -b -x /usr/bin/rmr -- -c "$RAMCONF"
 		klog "rvd+rmr launched"
 		;;
