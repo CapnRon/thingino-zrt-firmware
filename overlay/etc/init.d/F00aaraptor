@@ -15,6 +15,10 @@ case "$1" in
 		mkdir -p "$RAMDIR"
 		rm -f "$PRE" "$PRE.part"
 		FSP=/sys/module/tx_isp_t23/parameters
+		# the kernel spreads the pre-roll over ~1.5 s (recycled ring): wait (<= 3 s) for preroll_done=1
+		i=0
+		while [ "$(cat $FSP/preroll_done 2>/dev/null || echo 1)" = 0 ] && [ $i -lt 60 ]; do sleep 0.05; i=$((i+1)); done
+		[ $i -gt 0 ] && klog "preroll wait ${i}x50ms"
 		NFR=$(cat $FSP/preroll_count 2>/dev/null); EVERY=$(cat $FSP/preroll_every 2>/dev/null)
 		[ -n "$NFR" ] && [ "$NFR" -ge 1 ] 2>/dev/null || NFR=1
 		[ -n "$EVERY" ] && [ "$EVERY" -ge 1 ] 2>/dev/null || EVERY=8

@@ -1,0 +1,171 @@
+From: CapnRon <capnron@users.noreply.github.com>
+Subject: t23 fast_start: recycle ch0 buffers to spread the pre-roll over ~1.5 s
+
+Nothing consumes the primed ch0 ring before the streamer starts, so the ISP
+stalls after nrvbs frames and preroll_every>1 can capture nothing more. The prime
+thread now DQBUF/QBUFs completed buffers (non-blocking, kernel mode) so the
+sensor keeps producing, takes pre-roll frames on a timer (every*40 ms), logs free
+RAM, and sets preroll_done for userspace.
+
+---
+--- a/driver/t23/tx_isp_t23_fast_start.inc	2026-12-20 19:29:56.753342827 +0800
++++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-20 19:30:26.330084261 +0800
+@@ -75,6 +75,9 @@
+ module_param_named(preroll_count, t23_fs_preroll_count, uint, 0444);
+ static uint t23_fs_preroll_ms;
+ module_param_named(preroll_ms, t23_fs_preroll_ms, uint, 0444);
++static uint t23_fs_preroll_done;
++module_param_named(preroll_done, t23_fs_preroll_done, uint, 0444);
++MODULE_PARM_DESC(preroll_done, "fast_start: 1 once the pre-roll capture has finished (userspace waits for it)");
+ static struct proc_dir_entry *t23_fs_snap_proc;
+ static struct proc_dir_entry *t23_fs_preroll_proc;
+ 
+@@ -359,6 +362,57 @@
+ 	return frame_channel_unlocked_ioctl(&t23_fs_kf_ch0, cmd, (unsigned long)arg);
+ }
+ 
++/*
++ * ZRT pre-roll recycling: nothing consumes the primed channel 0 ring before the streamer starts, so the
++ * ISP stalls once the nrvbs buffers are done.  The prime thread takes one completed buffer (non-blocking),
++ * optionally copies it (uncached read: the ISP wrote it by DMA), and queues it again, so the sensor keeps
++ * producing frames while the pre-roll is spread over ~1.5 s.  Returns the buffer index, -EAGAIN when no
++ * buffer is done, or another negative errno (the caller stops recycling and leaves the ring as it is).
++ */
++static int t23_fs_recycle(uintptr_t chan, uint addr, uint size, void *dst)
++{
++	uint32_t b[0x11];
++	mm_segment_t ofs;
++	long r;
++	int idx, tries;
++
++	if (!t23_fs_primed || FC32(chan, 0x224) == 0)
++		return -EAGAIN;
++	ofs = get_fs();
++	set_fs(KERNEL_DS);
++	t23_fs_kmode = 1;
++	memset(b, 0, sizeof(b));
++	b[1] = 1;				/* V4L2_BUF_TYPE_VIDEO_CAPTURE */
++	r = t23_fs_ch0_ioctl(0xc0445611U, b);	/* VIDIOC_DQBUF */
++	if (r < 0)
++		goto out;
++	idx = (int)b[0];
++	if (idx < 0 || idx >= (frame_channel_nrvbs ? frame_channel_nrvbs : 1)) {
++		r = -EINVAL;		/* cannot requeue an unknown buffer */
++		goto out;
++	}
++	if (dst)
++		memcpy(dst, (void *)((unsigned long)(addr + (uint)idx * size) | 0xA0000000UL), size);
++	r = idx;
++	for (tries = 0; tries < 3; tries++) {
++		memset(b, 0, sizeof(b));
++		b[0] = idx;
++		b[1] = 1;
++		b[12] = 2;			/* V4L2_MEMORY_USERPTR */
++		b[13] = addr + (uint)idx * size;
++		b[14] = size;
++		if (t23_fs_ch0_ioctl(0xc044560fU, b) >= 0)	/* VIDIOC_QBUF */
++			goto out;
++		msleep(1);
++	}
++	printk(KERN_ERR "t23: fast_start: pre-roll recycle: QBUF of buffer %d failed\n", idx);
++	r = -EIO;
++out:
++	t23_fs_kmode = 0;
++	set_fs(ofs);
++	return (int)r;
++}
++
+ #define T23_FS_STEP(what, expr) do { ret = (expr); if (ret < 0) { \
+ 	printk(KERN_ERR "t23: fast_start: %s failed (%ld)\n", what, ret); goto out; } } while (0)
+ 
+@@ -532,6 +586,13 @@
+ 				if (slots < 1) slots = 1;
+ 				if (slots > 4) slots = 4;
+ 				if (every < 1) every = 1;
++				{
++					struct sysinfo si;
++
++					si_meminfo(&si);
++					printk(KERN_NOTICE "t23: fast_start: free RAM %lu KB before the %d-slot pre-roll\n",
++					       (unsigned long)si.freeram * si.mem_unit / 1024, slots);
++				}
+ 				/* low memory: fall back to fewer frames rather than none */
+ 				while (!(snap = vmalloc((size_t)size * slots)) && slots > 1)
+ 					slots--;
+@@ -555,30 +616,53 @@
+ 					t23_fs_preroll_count = 1;
+ 					t23_fs_preroll_ms = t23_fs_snap_ms;
+ 					mutex_unlock(&t23_fs_snap_lock);
+-					/* The primed ring has nrvbs buffers and nothing returns them, so the sensor stalls
+-					 * once they are full: only the first nrvbs frames can exist.  Collect the rest while
+-					 * they arrive, but stop well before the streamer opens the ISP (~1.4 s of boot). */
+-					while (copied < (uint)slots && !kthread_should_stop() &&
+-					       time_before(jiffies, t0 + HZ)) {
+-						uint a2 = lastaddr[0];
+-
+-						if (a2 != last_seen && a2 >= lo && a2 <= hi) {
+-							last_seen = a2;
+-							if (++seen % (uint)every == 0) {
++					/* Frames 1..slots-1 are taken on a timer, every*40 ms apart (25 fps), from the
++					 * recycled ring (t23_fs_recycle keeps the sensor producing).  The window ends when
++					 * the last slot is filled or after slots*step + 0.5 s; userspace waits for
++					 * preroll_done.  If recycling fails the ring is left as it is (old behaviour). */
++					{
++						unsigned long step = msecs_to_jiffies((uint)every * 40);
++						unsigned long next = jiffies + step;
++						unsigned long end = jiffies + (unsigned long)slots * step + HZ / 2;
++						uint recycled = 0;
++
++						if (time_after(end, t0 + 3 * HZ))
++							end = t0 + 3 * HZ;
++						while (copied < (uint)slots && !kthread_should_stop() && t23_fs_primed &&
++						       time_before(jiffies, end)) {
++							int take = time_after_eq(jiffies, next);
++							int r;
++
++							if (take) {
+ 								mutex_lock(&t23_fs_snap_lock);
+ 								if (t23_fs_snap_buf != snap) {	/* released meanwhile */
+ 									mutex_unlock(&t23_fs_snap_lock);
+ 									break;
+ 								}
+-								memcpy((char *)snap + (size_t)copied * size,
+-								       T23_FS_PHYS(a2), size);
+-								copied++;
+-								t23_fs_preroll_count = copied;
++								r = t23_fs_recycle(chan, addr, size, (char *)snap + (size_t)copied * size);
++								if (r >= 0) {
++									copied++;
++									t23_fs_preroll_count = copied;
++									next += step;
++								}
+ 								mutex_unlock(&t23_fs_snap_lock);
++							} else {
++								r = t23_fs_recycle(chan, addr, size, NULL);
++							}
++							if (r >= 0) {
++								recycled++;
++								continue;
++							}
++							if (r != -EAGAIN) {
++								printk(KERN_ERR "t23: fast_start: pre-roll recycle stopped (%d)\n", r);
++								break;
+ 							}
++							msleep(1);
+ 						}
+-						msleep(1);
++						printk(KERN_NOTICE "t23: fast_start: pre-roll recycled %u buffers\n", recycled);
+ 					}
++					t23_fs_preroll_ms = jiffies_to_msecs(jiffies - t0);
++					t23_fs_preroll_done = 1;
+ 					printk(KERN_NOTICE "t23: fast_start: pre-roll %u/%d frames (every %d, ring 0x%08x..0x%08x) at %u ms after load\n",
+ 					       copied, slots, every, lo, hi, t23_fs_snap_ms);
+ 				} else {
+@@ -589,6 +673,7 @@
+ 		}
+ 	}
+ done:
++	t23_fs_preroll_done = 1;
+ 	complete_all(&t23_fs_done);
+ 	while (!kthread_should_stop())
+ 		msleep(50);
