@@ -10,7 +10,7 @@ flag, so the streamer's own early ioctls keep the first-call-ignored treatment.
 
 ---
 --- a/driver/t23/tx_isp_t23_fast_start.inc	2026-12-20 21:33:28.360169787 +0800
-+++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-20 21:34:24.403448934 +0800
++++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-20 21:40:32.650121319 +0800
 @@ -76,6 +76,22 @@
  static uint t23_fs_preroll_ms;
  module_param_named(preroll_ms, t23_fs_preroll_ms, uint, 0444);
@@ -85,7 +85,7 @@ flag, so the streamer's own early ioctls keep the first-call-ignored treatment.
  	if (idx < 0 || idx >= (frame_channel_nrvbs ? frame_channel_nrvbs : 1)) {
  		r = -EINVAL;		/* cannot requeue an unknown buffer */
  		goto out;
-@@ -408,11 +435,170 @@
+@@ -408,11 +435,173 @@
  	printk(KERN_ERR "t23: fast_start: pre-roll recycle: QBUF of buffer %d failed\n", idx);
  	r = -EIO;
  out:
@@ -208,8 +208,8 @@ flag, so the streamer's own early ioctls keep the first-call-ignored treatment.
 +	t23_fs_handoff = 1;
 +	mutex_lock(&t23_fs_snap_lock);
 +	mutex_unlock(&t23_fs_snap_lock);
-+	printk(KERN_NOTICE "t23: fast_start: streamer took channel 0 at %u ms, handing out %u pre-roll frames\n",
-+	       jiffies_to_msecs(jiffies), t23_fs_pr_n);
++	printk(KERN_NOTICE "t23: fast_start: streamer took channel 0, handing out %u pre-roll frames\n",
++	       t23_fs_pr_n);
 +}
 +
 +/* a DQBUF about to return buffer b to the streamer: overwrite it with the next stored frame */
@@ -217,15 +217,18 @@ flag, so the streamer's own early ioctls keep the first-call-ignored treatment.
 +{
 +	void *buf = NULL;
 +	uint k;
-+	uint32_t ua = b[13];
 +	uint size = t23_fs_snap_size;
++	uint32_t ua;
 +
 +	if (!t23_fs_replay_on || !t23_fs_handoff || (t23_fs_task && current == t23_fs_task) || FC32(chan, 0x2c0) != 0)
 +		return;
++	/* the dequeued struct does not carry the address here (word 13 is 0): the primed ring is contiguous,
++	 * buffer i sits at fs_chn0_paddr + i * size */
++	ua = t23_fs_chn0_paddr + b[0] * size;
 +	mutex_lock(&t23_fs_snap_lock);
 +	if (t23_fs_snap_buf && t23_fs_replay_next < t23_fs_pr_n) {
 +		k = t23_fs_replay_next;
-+		if (ua >= t23_fs_chn0_paddr &&
++		if (b[0] < (uint)(frame_channel_nrvbs ? frame_channel_nrvbs : 1) &&
 +		    ua + size <= t23_fs_chn0_paddr + (uint)(frame_channel_nrvbs ? frame_channel_nrvbs : 1) * size) {
 +			memcpy((void *)((unsigned long)ua | 0xA0000000UL),
 +			       (char *)t23_fs_snap_buf + (size_t)t23_fs_pr_slot[k] * size, size);
@@ -236,8 +239,8 @@ flag, so the streamer's own early ioctls keep the first-call-ignored treatment.
 +				printk(KERN_NOTICE "t23: fast_start: replayed pre-roll frame %u/%u into buffer 0x%08x (ts %u.%06u)\n",
 +				       k + 1, t23_fs_pr_n, ua, b[5], b[6]);
 +		} else {
-+			printk(KERN_ERR "t23: fast_start: replay: buffer 0x%08x is not in the primed ring (0x%08x), replay dropped\n",
-+			       ua, t23_fs_chn0_paddr);
++			printk(KERN_ERR "t23: fast_start: replay: buffer index %u (addr 0x%08x) is not in the primed ring (0x%08x), replay dropped\n",
++			       b[0], ua, t23_fs_chn0_paddr);
 +			t23_fs_replay_next = t23_fs_pr_n;
 +		}
 +	}
@@ -257,7 +260,7 @@ flag, so the streamer's own early ioctls keep the first-call-ignored treatment.
  #define T23_FS_STEP(what, expr) do { ret = (expr); if (ret < 0) { \
  	printk(KERN_ERR "t23: fast_start: %s failed (%ld)\n", what, ret); goto out; } } while (0)
  
-@@ -575,7 +761,7 @@
+@@ -575,7 +764,7 @@
  				void *snap;
  
  				if (slots < 1) slots = 1;
@@ -266,7 +269,7 @@ flag, so the streamer's own early ioctls keep the first-call-ignored treatment.
  				if (every < 1) every = 1;
  				{
  					struct sysinfo si;
-@@ -611,7 +797,10 @@
+@@ -611,7 +800,10 @@
  					 * recycled ring (t23_fs_recycle keeps the sensor producing).  The window ends when
  					 * the last slot is filled or after slots*step + 0.5 s; userspace waits for
  					 * preroll_done.  If recycling fails the ring is left as it is (old behaviour). */
@@ -278,7 +281,7 @@ flag, so the streamer's own early ioctls keep the first-call-ignored treatment.
  						unsigned long step = msecs_to_jiffies((uint)every * 40);
  						unsigned long next = jiffies + step;
  						unsigned long end = jiffies + (unsigned long)slots * step + HZ / 2;
-@@ -630,7 +819,7 @@
+@@ -630,7 +822,7 @@
  									mutex_unlock(&t23_fs_snap_lock);
  									break;
  								}
@@ -287,7 +290,7 @@ flag, so the streamer's own early ioctls keep the first-call-ignored treatment.
  								if (r >= 0) {
  									copied++;
  									t23_fs_preroll_count = copied;
-@@ -638,7 +827,7 @@
+@@ -638,7 +830,7 @@
  								}
  								mutex_unlock(&t23_fs_snap_lock);
  							} else {
