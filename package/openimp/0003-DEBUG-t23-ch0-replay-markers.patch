@@ -1,0 +1,105 @@
+From: CapnRon <capnron@users.noreply.github.com>
+Subject: DEBUG t23: ch0 kmsg markers for the pre-roll replay path
+
+Bench-only: up to 80 lines on /dev/kmsg showing each ch0 dequeue, publish,
+recycle, drop, expiry and the first pulls. Drop this patch once the replay works.
+
+---
+--- a/src/kernel_interface.c	2026-12-21 01:59:39.727184738 +0800
++++ b/src/kernel_interface.c	2026-12-21 01:59:49.566319241 +0800
+@@ -2072,7 +2072,30 @@
+     if (chn == 0)
+         __atomic_store_n(&vbm_replay_hold_since[0], 0, __ATOMIC_RELAXED);
+ }
++
++/* DEBUG (patch 0003): ch0 markers on /dev/kmsg, 80 lines at most, to see where replayed frames go. */
++static void vbm_mark(int chn, const char *fmt, ...)
++{
++    static int count;
++    char buf[200];
++    int fd, n;
++    va_list ap;
++
++    if (chn != 0 || __atomic_add_fetch(&count, 1, __ATOMIC_RELAXED) > 80)
++        return;
++    n = snprintf(buf, sizeof(buf), "<6>openimp-vbm: %u ms ", (unsigned)vbm_now_ms());
++    va_start(ap, fmt);
++    n += vsnprintf(buf + n, sizeof(buf) - (size_t)n, fmt, ap);
++    va_end(ap);
++    fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
++    if (fd < 0)
++        return;
++    if (n > 0)
++        (void)!write(fd, buf, (size_t)n);
++    close(fd);
++}
+ #else
++#define vbm_mark(chn, ...) ((void)0)
+ #define vbm_replay_hold_arm(chn) ((void)0)
+ #define vbm_replay_hold_active(chn) 0
+ #define vbm_replay_hold_end(chn) ((void)0)
+@@ -2307,6 +2330,8 @@
+         return n;
+     n = vbm_recycle_ready(chn);
+     if (n)
++        vbm_mark(chn, "expired frames=%d", n);
++    if (n)
+         ki_trace("libimp/VBM: ready-expired ch=%d frames=%d age=%u\n", chn, n, age);
+     return n;
+ }
+@@ -2443,6 +2468,7 @@
+         pthread_mutex_unlock(&pool->queue_mutex);
+         if (old < 0 || old >= pool->frame_count)
+             break;
++        vbm_mark(chn, "drop-oldest idx=%d", old);
+         ki_trace("libimp/VBM: ready-drop-oldest ch=%d idx=%d\n", chn, old);
+         VBMReleaseFrame(chn, &pool->frames[old]);
+         if (pool->buf_in_userspace[old])
+@@ -2714,6 +2740,8 @@
+         return -1;
+     }
+     vbm_replay_hold_arm(chn);   /* first ch0 dequeue: a pre-roll replay may be coming in */
++    vbm_mark(chn, "dq idx=%d abs=%llu hold=%d", idx, (unsigned long long)absolute_timestamp,
++             vbm_replay_hold_active(chn));
+     if (idx < 0 || idx >= pool->frame_count) {
+         static unsigned int bad_idx;
+ 
+@@ -2813,6 +2841,7 @@
+ #if defined(PLATFORM_T31) || defined(PLATFORM_T23) || \
+     defined(PLATFORM_T21) || defined(PLATFORM_T30)
+     if (vbm_pull_idle(chn)) {
++        vbm_mark(chn, "idle-recycle idx=%d", idx);
+         VBM_DQ_STEP(chn, VBM_DQ_STEP_REQUEUE);
+         VBMRecycleIdleFrames(chn);
+         VBMReleaseFrame(chn, &pool->frames[idx]);
+@@ -2840,6 +2869,7 @@
+         VBMFrame *captured = &pool->frames[idx];
+ 
+         pthread_mutex_unlock(&pool->queue_mutex);
++        vbm_mark(chn, "ready-queue-full idx=%d", idx);
+         VBM_DQ_STEP(chn, VBM_DQ_STEP_REQUEUE);
+         ki_trace("libimp/VBM: ready-queue-full ch=%d idx=%d count=%d\n",
+                  chn, idx, pool->queue_count);
+@@ -2868,6 +2898,7 @@
+ #endif
+ 
+     *frame_out = &pool->frames[idx];
++    vbm_mark(chn, "published idx=%d count=%d", idx, pool->queue_count);
+     ki_trace("libimp/VBM: ready ch=%d idx=%d count=%d frame=%p\n",
+              chn, idx, pool->queue_count, *frame_out);
+     return 0;
+@@ -3142,6 +3173,14 @@
+     defined(PLATFORM_T21) || defined(PLATFORM_T30)
+     __atomic_store_n(&vbm_last_pull_ms[chn], vbm_now_ms(), __ATOMIC_RELAXED);
+ #endif
++    {
++        static int pull_marks;
++
++        if (chn == 0 && pull_marks < 8) {
++            pull_marks++;
++            vbm_mark(chn, "pull queue=%d hold=%d", pool->queue_count, vbm_replay_hold_active(chn));
++        }
++    }
+     vbm_replay_hold_end(chn);   /* the encoder is pulling now */
+ 
+     /* Get next available frame from queue */
