@@ -35,8 +35,12 @@ case "$1" in
 			fi
 		fi
 		# persist the raw first frame and release the kernel's pre-roll buffer (3 MB per frame)
-		[ -x /etc/init.d/F00snap ] && /etc/init.d/F00snap start
+		# replay mode: frame 0 is replayed into the live clip, so the raw snapshot copy (0.4 s, 3 MB via /proc) is
+		# kept off the path to the rvd launch (PLAN-2026-12-10: F00snap must not run before/inside the rvd start path)
+		[ "$REPLAY" != 1 ] && [ -x /etc/init.d/F00snap ] && /etc/init.d/F00snap start
+		klog "before F00raptor"
 		/etc/init.d/F00raptor start
+		klog "after F00raptor"
 		mkdir -p "$RAMDIR" /var/run/rss
 		cp "$CONF" "$RAMCONF"
 		sed -i "s|^[[:space:]]*#*[[:space:]]*storage_path[[:space:]]*=.*|storage_path = /dev/shm/raptor|" "$RAMCONF"
@@ -47,6 +51,7 @@ case "$1" in
 			sed -i "/^\\[recording\\]/a preroll_width = 1920" "$RAMCONF"
 			sed -i "/^\\[recording\\]/a preroll_file = $PRE" "$RAMCONF"
 		fi
+		klog "rmr conf ready"
 		if pidof rmr >/dev/null 2>&1; then killall rmr 2>/dev/null; sleep 0.2; fi
 		TZ=UTC start-stop-daemon -S -b -x /usr/bin/rmr -- -c "$RAMCONF"
 		klog "rvd+rmr launched"
