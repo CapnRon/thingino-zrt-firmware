@@ -65,9 +65,14 @@ mount -t squashfs -o ro /dev/$sysblk /system || die "mount $sysblk (system)"
 # /dev move.
 (
 	exec 3>/dev/kmsg
-	echo "zrt-i: prefetch start" >&3
 	S=/system/usr
-	cat $S/lib/libimp.so $S/lib/libatomic.so.1.2.0 $S/bin/zrt-preroll \
+	# Low priority (nice 19), so it mostly uses CPU the boot chain leaves idle.
+	# Not SCHED_IDLE: 3.10 squashfs has one decompressor lock, and an idle-class
+	# holder could stall foreground reads.  Wraps the cat itself (in this
+	# subshell $$ is PID 1).
+	PRIO="/bin/busybox nice -n 19"
+	echo "zrt-i: prefetch start (nice 19)" >&3
+	$PRIO /bin/busybox cat $S/lib/libimp.so $S/lib/libatomic.so.1.2.0 $S/bin/zrt-preroll \
 	    $S/bin/rvd $S/lib/librss_common.so $S/lib/librss_ipc.so $S/lib/libalog.so \
 	    $S/bin/rmr $S/share/sensor/os02g10-t23.bin >/dev/null 2>&1
 	echo "zrt-i: prefetch done" >&3

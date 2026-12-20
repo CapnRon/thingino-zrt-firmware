@@ -1,0 +1,64 @@
+diff -ruN a/rmr/rmr.h b/rmr/rmr.h
+--- a/rmr/rmr.h	2026-12-21 04:19:32.579999248 +0800
++++ b/rmr/rmr.h	2026-12-21 04:19:32.590264560 +0800
+@@ -12,6 +12,12 @@
+ #include <pthread.h>
+ #include <stdbool.h>
+ #include <stdint.h>
++
++/* 'no base yet' marker for the per-segment timestamp bases.  Not -1/<0: with the
++ * ZRT pre-roll the live base sits before the stream's first timestamp and can be
++ * legitimately negative when the IMP clock starts near zero. */
++#define RMR_TS_UNSET INT64_MIN
++#include <stdint.h>
+ #include <stdatomic.h>
+ 
+ #include "rmr_gps.h"
+diff -ruN a/rmr/rmr_main.c b/rmr/rmr_main.c
+--- a/rmr/rmr_main.c	2026-12-21 04:19:32.579964810 +0800
++++ b/rmr/rmr_main.c	2026-12-21 04:19:32.590806970 +0800
+@@ -324,7 +324,7 @@
+ 	}
+ 
+ 	t->clip_fd = fd;
+-	t->clip_v_ts_base = -1;
++	t->clip_v_ts_base = RMR_TS_UNSET;
+ 	t->clip_a_dts = 0;
+ 	t->clip_a_ts_base = -1;
+ 	t->clip_start_us = now;
+@@ -487,7 +487,7 @@
+ 	if (!t->clip_mux)
+ 		return;
+ 
+-	if (t->clip_v_ts_base < 0)
++	if (t->clip_v_ts_base == RMR_TS_UNSET)
+ 		t->clip_v_ts_base = timestamp;
+ 
+ 	int64_t v_dts = (timestamp - t->clip_v_ts_base) * 90 / 1000;
+@@ -1331,7 +1331,7 @@
+ 	if (!t->mux) {
+ 		if (!meta->is_key || start_segment(t) < 0)
+ 			return;
+-		t->v_ts_base = -1;
++		t->v_ts_base = RMR_TS_UNSET;
+ 		t->a_dts = 0;
+ 		t->a_ts_base = -1;
+ 		t->frames_written = 0;
+@@ -1340,7 +1340,7 @@
+ 	}
+ 
+ 	/* DTS from ring timestamp */
+-	if (t->v_ts_base < 0)
++	if (t->v_ts_base == RMR_TS_UNSET)
+ 		t->v_ts_base = meta->timestamp;
+ 	int64_t v_dts = (meta->timestamp - t->v_ts_base) * 90 / 1000;
+ 
+@@ -1776,7 +1776,7 @@
+ 		rss_strlcpy(t->tag, specs[i].tag, sizeof(t->tag));
+ 		t->segment_fd = -1;
+ 		t->clip_fd = -1;
+-		t->v_ts_base = -1;
++		t->v_ts_base = RMR_TS_UNSET;
+ 		t->a_ts_base = -1;
+ 		t->last_src_seq = RSS_SRC_SEQ_NONE;
+ 	}
