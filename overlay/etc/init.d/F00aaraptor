@@ -34,23 +34,24 @@ case "$1" in
 				fi
 			fi
 		fi
-		# persist the raw first frame and release the kernel's pre-roll buffer (3 MB per frame)
-		# replay mode: frame 0 is replayed into the live clip, so the raw snapshot copy (0.4 s, 3 MB via /proc) is
-		# kept off the path to the rvd launch (PLAN-2026-12-10: F00snap must not run before/inside the rvd start path)
-		[ "$REPLAY" != 1 ] && [ -x /etc/init.d/F00snap ] && /etc/init.d/F00snap start
-		klog "before F00raptor"
-		/etc/init.d/F00raptor start
-		klog "after F00raptor"
+		# Timing build: the raw first-frame copy of F00snap (3 MB through /proc, ~0.4 s) stays off the path to the
+		# rvd launch (PLAN-2026-12-10: F00snap must not run before/inside the rvd start path).  Without replay the
+		# kernel still needs the pre-roll buffers released (3 MB each) once zrt-preroll has encoded them.
+		[ "$REPLAY" != 1 ] && [ -w /proc/tx_isp_preroll ] && echo 1 > /proc/tx_isp_preroll 2>/dev/null
+		klog "before rvd"
+		# F00raptor/S31raptor re-exec under flock and fork grep/awk several times; the early path needs none of it
+		# (devtmpfs, /dev/shm and /tmp are mounted by inittab before this script runs).
+		S31RAPTOR_LOCKED=1 /etc/init.d/S31raptor early >/dev/null 2>&1
+		klog "after rvd start"
 		mkdir -p "$RAMDIR" /var/run/rss
-		cp "$CONF" "$RAMCONF"
-		sed -i "s|^[[:space:]]*#*[[:space:]]*storage_path[[:space:]]*=.*|storage_path = /dev/shm/raptor|" "$RAMCONF"
-		sed -i "/^\[recording\]/,/^\[webrtc\]/s|^[[:space:]]*#*[[:space:]]*max_storage_mb[[:space:]]*=.*|max_storage_mb = 8|" "$RAMCONF"
+		# one sed pass instead of cp + 2..6 sed -i (each a fork plus a temp file)
+		set -- -e "s|^[[:space:]]*#*[[:space:]]*storage_path[[:space:]]*=.*|storage_path = /dev/shm/raptor|" \
+			-e "/^\[recording\]/,/^\[webrtc\]/s|^[[:space:]]*#*[[:space:]]*max_storage_mb[[:space:]]*=.*|max_storage_mb = 8|"
 		if [ -s "$PRE" ]; then
-			sed -i "/^\\[recording\\]/a preroll_interval_ms = $((EVERY * 40))" "$RAMCONF"
-			sed -i "/^\\[recording\\]/a preroll_height = 1080" "$RAMCONF"
-			sed -i "/^\\[recording\\]/a preroll_width = 1920" "$RAMCONF"
-			sed -i "/^\\[recording\\]/a preroll_file = $PRE" "$RAMCONF"
+			set -- "$@" -e "/^\[recording\]/a preroll_file = $PRE" -e "/^\[recording\]/a preroll_width = 1920" \
+				-e "/^\[recording\]/a preroll_height = 1080" -e "/^\[recording\]/a preroll_interval_ms = $((EVERY * 40))"
 		fi
+		sed "$@" "$CONF" > "$RAMCONF"
 		klog "rmr conf ready"
 		if pidof rmr >/dev/null 2>&1; then killall rmr 2>/dev/null; sleep 0.2; fi
 		TZ=UTC start-stop-daemon -S -b -x /usr/bin/rmr -- -c "$RAMCONF"

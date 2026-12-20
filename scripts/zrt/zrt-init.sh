@@ -14,6 +14,8 @@ die() {
 mount -t proc proc /proc || die "mount /proc"
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
+ks() { echo "zrt-i: $1" > /dev/kmsg; }
+ks start
 
 # The SFC driver is a module (SDK form). As a built-in it probed at ~0.1 s,
 # before the clk framework was ready, so cgu_ssi could not be set and every
@@ -30,12 +32,13 @@ if [ -e /sys/module/tx_isp_t23 ]; then
 else
 	ls -l /lib/modules/tx-isp-t23.ko 2>&1
 	SEED=$(/bin/zrt-seed get 2>/dev/null)
-	insmod /lib/modules/tx-isp-t23.ko fast_start=1 sensor_session_reinit=0 preroll_frames=4 preroll_every=3 preroll_replay=1 $SEED || \
+	insmod /lib/modules/tx-isp-t23.ko fast_start=1 sensor_session_reinit=0 preroll_frames=2 preroll_every=3 preroll_replay=0 $SEED || \
 		echo "zrt-init: tx-isp insmod failed rc=$?"
 fi
 # The sensor module and its IQ are also in the initramfs: bind the sensor
 # here, before the system squashfs, so the fast-start work can run without
 # waiting for a filesystem mount.
+ks "tx-isp insmod done"
 ls -l /lib/modules/sensor_os02g10_t23.ko /etc/sensor/os02g10-t23.bin 2>&1
 if [ -d /sys/bus/i2c/drivers/os02g10 ]; then
 	echo "zrt-init: os02g10 sensor built-in; skipping module insmod"
@@ -44,6 +47,7 @@ else
 		echo "zrt-init: sensor insmod failed rc=$?"
 fi
 
+ks "sensor insmod done"
 sysblk=$(awk -F: '/"system"/{print "mtdblock" substr($1,4)}' /proc/mtd)
 datblk=$(awk -F: '/"data"/{print "mtdblock" substr($1,4)}' /proc/mtd)
 datmtd=$(awk -F: '/"data"/{print $1}' /proc/mtd)
@@ -62,12 +66,14 @@ if ! grep -q '^sensor_os02g10_t23 ' /proc/modules; then
 	insmod "$SENSMOD" || echo "zrt-init: sensor insmod failed rc=$?"
 fi
 
+ks "system squashfs mounted"
 if ! mount -t jffs2 -o noatime /dev/$datblk /overlay 2>/dev/null; then
 	echo "zrt-init: formatting $datmtd (data)"
 	flash_eraseall -j /dev/$datmtd
 	mount -t jffs2 -o noatime /dev/$datblk /overlay || die "mount $datblk (data)"
 fi
 
+ks "jffs2 mounted"
 mkdir -p /overlay/root /overlay/work
 
 if grep -q overlayfs /proc/filesystems; then
@@ -78,6 +84,7 @@ else
 		|| die "mount overlay"
 fi
 
+ks "overlay mounted"
 # pivot_root() refuses to run from the initramfs rootfs (see
 # Documentation/filesystems/ramfs-rootfs-initramfs.txt); switch_root() is
 # the supported hand-off.  Move the persistent mounts into the new root
@@ -91,4 +98,5 @@ mount -o bind /mnt/overlay/root /mnt/overlay || die "bind /overlay"
 
 awk '{print "zrt-init: switch_root at", $1}' /mnt/proc/uptime
 
+ks "exec switch_root"
 exec switch_root /mnt /sbin/init

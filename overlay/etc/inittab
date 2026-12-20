@@ -2,14 +2,11 @@
 
 ::sysinit:/bin/sh -c 'echo "zrt-t: init start" > /dev/kmsg'
 ::sysinit:/bin/mount -t proc proc /proc
-::sysinit:/bin/sh -c 'echo "zrt-t: proc mounted" > /dev/kmsg'
 ::sysinit:/bin/sh -c 'if ! grep -q nfs /proc/mounts; then /bin/mount -o remount,rw /; fi'
-::sysinit:/bin/sh -c 'echo "zrt-t: rw remounted" > /dev/kmsg'
 ::sysinit:/bin/mkdir -p /dev/pts
-::sysinit:/bin/mkdir -p /dev/shm
 ::sysinit:/bin/sh -c 'mkdir -p /dev/shm /tmp /run; mount -t tmpfs -o mode=1777 tmpfs /dev/shm 2>/dev/null; mount -t tmpfs -o mode=1777 tmpfs /tmp 2>/dev/null; mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run 2>/dev/null; echo "zrt-early: tmpfs ready" > /dev/kmsg; echo "zrt-early: rvd deferred to F00aaraptor" > /dev/kmsg'
 ::sysinit:/bin/mount -a
-::sysinit:/bin/sh -c 'echo "zrt-t: mount -a done" > /dev/kmsg'
+::sysinit:/etc/init.d/F00aaraptor start
 ::sysinit:/bin/mkdir -p /run/lock/subsys
 ::sysinit:/bin/mkdir -p /run/dropbear
 ::sysinit:/bin/mkdir -p /mnt/nfs
@@ -18,8 +15,6 @@ null::sysinit:/bin/ln -sf /proc/self/fd/0 /dev/stdin
 null::sysinit:/bin/ln -sf /proc/self/fd/1 /dev/stdout
 null::sysinit:/bin/ln -sf /proc/self/fd/2 /dev/stderr
 ::sysinit:/bin/hostname -F /etc/hostname
-::sysinit:/bin/sh -c 'echo "zrt-t: before F00aaraptor" > /dev/kmsg'
-::sysinit:/etc/init.d/F00aaraptor start
 ::sysinit:/etc/init.d/F00mmc start
 ::sysinit:/etc/init.d/K99watchdog start
 ::sysinit:/etc/init.d/rcF
