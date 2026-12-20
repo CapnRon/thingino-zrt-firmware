@@ -15,18 +15,23 @@ case "$1" in
 		mkdir -p "$RAMDIR"
 		rm -f "$PRE" "$PRE.part"
 		FSP=/sys/module/tx_isp_t23/parameters
-		# the kernel spreads the pre-roll over ~1.5 s (recycled ring): wait (<= 3 s) for preroll_done=1
-		i=0
-		while [ "$(cat $FSP/preroll_done 2>/dev/null || echo 1)" = 0 ] && [ $i -lt 60 ]; do sleep 0.05; i=$((i+1)); done
-		[ $i -gt 0 ] && klog "preroll wait ${i}x50ms"
-		NFR=$(cat $FSP/preroll_count 2>/dev/null); EVERY=$(cat $FSP/preroll_every 2>/dev/null)
-		[ -n "$NFR" ] && [ "$NFR" -ge 1 ] 2>/dev/null || NFR=1
-		[ -n "$EVERY" ] && [ "$EVERY" -ge 1 ] 2>/dev/null || EVERY=8
-		if [ -x /usr/bin/zrt-preroll ] && [ -r /proc/tx_isp_snapshot ]; then
-			if /usr/bin/zrt-preroll -q 30 -n "$NFR" -d $((EVERY * 40000)) -o "$PRE.part" >>"$RAMDIR/preroll.log" 2>&1 && [ -s "$PRE.part" ]; then
-				mv "$PRE.part" "$PRE"; klog "preroll encoded ($NFR frames)"
-			else
-				rm -f "$PRE.part"; klog "preroll failed (n=$NFR every=$EVERY): $(tail -n 4 "$RAMDIR/preroll.log" | tr '\n' '|' | cut -c1-300)"
+		# preroll_replay=1: the kernel hands the pre-roll frames to rvd through its first ch0 DQBUFs, so the
+		# live encoder encodes them: no wait, no zrt-preroll, no preroll_file.
+		REPLAY=$(cat $FSP/preroll_replay 2>/dev/null)
+		if [ "$REPLAY" != 1 ]; then
+			# the kernel spreads the pre-roll over ~1.5 s (recycled ring): wait (<= 3 s) for preroll_done=1
+			i=0
+			while [ "$(cat $FSP/preroll_done 2>/dev/null || echo 1)" = 0 ] && [ $i -lt 60 ]; do sleep 0.05; i=$((i+1)); done
+			[ $i -gt 0 ] && klog "preroll wait ${i}x50ms"
+			NFR=$(cat $FSP/preroll_count 2>/dev/null); EVERY=$(cat $FSP/preroll_every 2>/dev/null)
+			[ -n "$NFR" ] && [ "$NFR" -ge 1 ] 2>/dev/null || NFR=1
+			[ -n "$EVERY" ] && [ "$EVERY" -ge 1 ] 2>/dev/null || EVERY=8
+			if [ -x /usr/bin/zrt-preroll ] && [ -r /proc/tx_isp_snapshot ]; then
+				if /usr/bin/zrt-preroll -q 30 -n "$NFR" -d $((EVERY * 40000)) -o "$PRE.part" >>"$RAMDIR/preroll.log" 2>&1 && [ -s "$PRE.part" ]; then
+					mv "$PRE.part" "$PRE"; klog "preroll encoded ($NFR frames)"
+				else
+					rm -f "$PRE.part"; klog "preroll failed (n=$NFR every=$EVERY): $(tail -n 4 "$RAMDIR/preroll.log" | tr '\n' '|' | cut -c1-300)"
+				fi
 			fi
 		fi
 		# persist the raw first frame and release the kernel's pre-roll buffer (3 MB per frame)
