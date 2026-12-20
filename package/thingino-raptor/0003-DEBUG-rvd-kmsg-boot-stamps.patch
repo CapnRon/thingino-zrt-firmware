@@ -1,0 +1,118 @@
+diff -ruN a/rvd/rvd_frame_loop.c b/rvd/rvd_frame_loop.c
+--- a/rvd/rvd_frame_loop.c	2026-12-21 03:58:59.987941339 +0800
++++ b/rvd/rvd_frame_loop.c	2026-12-21 03:59:16.491023625 +0800
+@@ -472,6 +472,16 @@
+ 			ret = rss_ring_publish_iov(s->ring, iov, cnt, frame.timestamp,
+ 						   primary_nal_type(&frame), frame.is_key ? 1 : 0,
+ 						   s->is_jpeg ? RSS_SRC_SEQ_NONE : frame.seq);
++			{
++				static unsigned int ks_pub[8];
++
++				if (idx >= 0 && idx < 8 && ks_pub[idx] < 3) {
++					ks_pub[idx]++;
++					rvd_ks("stream%d publish #%u key=%d ret=%d ts=%lld", idx,
++					       ks_pub[idx], frame.is_key ? 1 : 0, ret,
++					       (long long)frame.timestamp);
++				}
++			}
+ 			if (ret != 0) {
+ 				if (!s->is_jpeg)
+ 					rss_ring_report_drop(s->ring, frame.seq);
+@@ -516,8 +526,11 @@
+ 	st->running = running;
+ 
+ 	/* Start per-channel encoder threads */
+-	for (int i = 0; i < st->stream_count; i++)
++	for (int i = 0; i < st->stream_count; i++) {
++		rvd_ks("stream%d start", i);
+ 		rvd_stream_start(st, i);
++		rvd_ks("stream%d started", i);
++	}
+ 	rvd_extra_attach(st); /* last: every base channel holds its rmem now */
+ 	rvd_apply_flip(st);
+ 
+diff -ruN a/rvd/rvd.h b/rvd/rvd.h
+--- a/rvd/rvd.h	2026-12-21 03:58:59.984299214 +0800
++++ b/rvd/rvd.h	2026-12-21 03:59:16.489545392 +0800
+@@ -290,4 +290,27 @@
+ int rvd_ivs_grab_raw(rvd_state_t *st, uint8_t *buf, size_t cap, uint32_t *size, uint32_t *w,
+ 		     uint32_t *h, int timeout_ms);
+ 
++/* ZRT DEBUG: boot-timing stamps in the kernel log (timestamped by printk). */
++#include <fcntl.h>
++#include <stdarg.h>
++#include <unistd.h>
++static inline void rvd_ks(const char *fmt, ...)
++{
++	char b[96];
++	va_list ap;
++	int n, fd = open("/dev/kmsg", O_WRONLY);
++
++	if (fd < 0)
++		return;
++	n = snprintf(b, sizeof(b), "rvd-ks: ");
++	va_start(ap, fmt);
++	n += vsnprintf(b + n, sizeof(b) - n - 1, fmt, ap);
++	va_end(ap);
++	if (n > (int)sizeof(b) - 2)
++		n = sizeof(b) - 2;
++	b[n++] = '\n';
++	(void)!write(fd, b, n);
++	close(fd);
++}
++
+ #endif /* RVD_H */
+diff -ruN a/rvd/rvd_main.c b/rvd/rvd_main.c
+--- a/rvd/rvd_main.c	2026-12-21 03:58:59.985791613 +0800
++++ b/rvd/rvd_main.c	2026-12-21 03:59:16.489712871 +0800
+@@ -39,9 +39,11 @@
+ int main(int argc, char **argv)
+ {
+ 	rss_daemon_ctx_t ctx;
++	rvd_ks("main");
+ 	int ret = rss_daemon_init(&ctx, "rvd", argc, argv, NULL);
+ 	if (ret != 0)
+ 		return ret < 0 ? 1 : 0;
++	rvd_ks("daemon init done");
+ 	rss_hal_set_log_func(hal_log_bridge);
+ 
+ 	/* Initialize state */
+@@ -57,6 +59,7 @@
+ 
+ 	/* Set up video pipeline */
+ 	ret = rvd_pipeline_init(&st);
++	rvd_ks("pipeline init returned %d", ret);
+ 	if (ret != RSS_OK) {
+ 		RSS_FATAL("pipeline init failed: %d", ret);
+ 		goto cleanup;
+diff -ruN a/rvd/rvd_pipeline.c b/rvd/rvd_pipeline.c
+--- a/rvd/rvd_pipeline.c	2026-12-21 03:58:59.986845893 +0800
++++ b/rvd/rvd_pipeline.c	2026-12-21 03:59:16.490713234 +0800
+@@ -1063,6 +1063,7 @@
+ 		return RSS_ERR;
+ 	}
+ 	st->ops = rss_hal_get_ops(st->hal_ctx);
++	rvd_ks("hal created");
+ 	st->hal_caps = st->ops->get_caps ? st->ops->get_caps(st->hal_ctx) : NULL;
+ 	if (strcasecmp(backend, "v4l2") == 0)
+ 		return rvd_pipeline_init_v4l2(st);
+@@ -1177,7 +1178,9 @@
+ 	}
+ 
+ 	/* ── 4. Init HAL (brings up ISP + sensor(s)) ── */
++	rvd_ks("hal init start");
+ 	ret = RSS_HAL_CALL(st->ops, init, st->hal_ctx, &multi_cfg);
++	rvd_ks("hal init done %d", ret);
+ 	if (ret != RSS_OK) {
+ 		RSS_FATAL("HAL init failed: %d", ret);
+ 		return ret;
+@@ -1786,7 +1789,9 @@
+ 	for (int i = 0; i < st->stream_count; i++) {
+ 		if (st->streams[i].is_jpeg)
+ 			continue;
++		rvd_ks("stream%d init start", i);
+ 		ret = rvd_stream_init(st, i);
++		rvd_ks("stream%d init done %d", i, ret);
+ 		if (ret != RSS_OK) {
+ 			RSS_FATAL("stream%d init failed: %d", i, ret);
+ 			return ret;

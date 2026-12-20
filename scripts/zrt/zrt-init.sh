@@ -58,6 +58,21 @@ datmtd=$(awk -F: '/"data"/{print $1}' /proc/mtd)
 mkdir -p /system /overlay /mnt
 mount -t squashfs -o ro /dev/$sysblk /system || die "mount $sysblk (system)"
 
+# Warm the page cache with the streamer's files while the kernel fast start
+# waits for frames.  The system squashfs is xz (about 3.7 MB/s cold on the
+# A1), and the overlay reads the same squashfs inodes, so these pages are
+# reused after switch_root.  Runs in the background; its kmsg fd survives the
+# /dev move.
+(
+	exec 3>/dev/kmsg
+	echo "zrt-i: prefetch start" >&3
+	S=/system/usr
+	cat $S/lib/libimp.so $S/lib/libatomic.so.1.2.0 $S/bin/zrt-preroll \
+	    $S/bin/rvd $S/lib/librss_common.so $S/lib/librss_ipc.so $S/lib/libalog.so \
+	    $S/bin/rmr $S/share/sensor/os02g10-t23.bin >/dev/null 2>&1
+	echo "zrt-i: prefetch done" >&3
+) &
+
 # Fallback only: the sensor and IQ normally come from the initramfs above.
 if ! grep -q '^sensor_os02g10_t23 ' /proc/modules; then
 	ln -sfn /system/usr/share/sensor /etc/sensor
@@ -85,6 +100,25 @@ else
 fi
 
 ks "overlay mounted"
+
+# busybox, uClibc and ld in this initramfs are the same files as in the
+# system squashfs (same build).  Keep RAM copies and bind them over the
+# squashfs ones, so init and every shell after switch_root skip the cold xz
+# read (0.31 s measured).  Copied with busybox's own cp -p (keeps the exec
+# bits); skipped entirely if anything fails.
+HOT=/hot
+if mkdir -p $HOT && mount -t tmpfs -o size=4m,mode=0755 hot $HOT 2>/dev/null; then
+	if /bin/busybox cp -p /bin/busybox /lib/libuClibc-1.0.59.so /lib/ld-uClibc-1.0.59.so $HOT/ &&
+	   $HOT/busybox true &&
+	   [ -f /mnt/bin/busybox ] && [ -f /mnt/lib/libuClibc-1.0.59.so ] && [ -f /mnt/lib/ld-uClibc-1.0.59.so ]; then
+		mount -o bind $HOT/libuClibc-1.0.59.so /mnt/lib/libuClibc-1.0.59.so &&
+		mount -o bind $HOT/ld-uClibc-1.0.59.so /mnt/lib/ld-uClibc-1.0.59.so &&
+		mount -o bind $HOT/busybox /mnt/bin/busybox &&
+		ks "hot busybox/uClibc bound" || ks "hot bind failed"
+	else
+		ks "hot copy skipped"
+	fi
+fi
 # pivot_root() refuses to run from the initramfs rootfs (see
 # Documentation/filesystems/ramfs-rootfs-initramfs.txt); switch_root() is
 # the supported hand-off.  Move the persistent mounts into the new root
@@ -98,5 +132,5 @@ mount -o bind /mnt/overlay/root /mnt/overlay || die "bind /overlay"
 
 awk '{print "zrt-init: switch_root at", $1}' /mnt/proc/uptime
 
-ks "exec switch_root"
+echo "zrt-i: exec switch_root" > /mnt/dev/kmsg 2>/dev/null
 exec switch_root /mnt /sbin/init
