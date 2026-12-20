@@ -1,0 +1,127 @@
+From: CapnRon <capnron@users.noreply.github.com>
+Subject: t23: hold the pre-roll replay frames until the encoder pulls
+
+The kernel replays the pre-roll frames on the first ch0 DQBUFs, before the
+encoder's first pull. Until then the pool counts as idle, so the idle recycle,
+the drop-oldest in VBMFeedDriver and VBMExpireReady returned every replayed
+buffer to the driver and none was encoded. While the kernel reports an active
+replay (preroll_replay=1, preroll_t0_us set), hold the ready queue from the first
+ch0 dequeue until the first pull, at most 4 s.
+
+---
+--- a/src/kernel_interface.c	2026-12-21 00:00:21.814095703 +0800
++++ b/src/kernel_interface.c	2026-12-21 00:00:21.829739388 +0800
+@@ -2009,8 +2009,79 @@
+         __atomic_store_n(&vbm_last_pull_ms[chn], vbm_now_ms(), __ATOMIC_RELAXED);
+ }
+ 
++#if defined(PLATFORM_T23)
++/*
++ * ZRT pre-roll replay hold.  The open-tx-isp fast-start driver hands the frames it captured before
++ * this process existed to the first ch0 DQBUFs.  The encoder only starts pulling a moment later, and
++ * until its first pull the pool counts as idle, so the idle recycle, the keep-the-driver-fed drop of
++ * the oldest ready frame and the expiry would all hand those buffers straight back and the replayed
++ * frames would never be encoded.  While the hold is on (from the first ch0 dequeue until the first
++ * pull, at most VBM_REPLAY_HOLD_MS) none of them touches the ready queue.
++ */
++#define VBM_REPLAY_HOLD_MS 4000u
++static uint32_t vbm_replay_hold_since[MAX_VBM_POOLS];
++static int vbm_replay_hold_state;       /* 0 not checked, 1 replay active, -1 none */
++
++static int vbm_replay_sysfs_int(const char *path)
++{
++    char buf[32];
++    int fd = open(path, O_RDONLY | O_CLOEXEC);
++    ssize_t n;
++
++    if (fd < 0)
++        return 0;
++    n = read(fd, buf, sizeof(buf) - 1);
++    close(fd);
++    if (n <= 0)
++        return 0;
++    buf[n] = 0;
++    return atoi(buf);
++}
++
++static void vbm_replay_hold_arm(int chn)
++{
++    if (chn != 0 || vbm_replay_hold_state != 0)
++        return;
++    if (vbm_replay_sysfs_int("/sys/module/tx_isp_t23/parameters/preroll_replay") == 1 &&
++        vbm_replay_sysfs_int("/sys/module/tx_isp_t23/parameters/preroll_t0_us") != 0) {
++        vbm_replay_hold_state = 1;
++        __atomic_store_n(&vbm_replay_hold_since[0], vbm_now_ms() | 1u, __ATOMIC_RELAXED);
++    } else {
++        vbm_replay_hold_state = -1;
++    }
++}
++
++static int vbm_replay_hold_active(int chn)
++{
++    uint32_t since;
++
++    if (chn != 0)
++        return 0;
++    since = __atomic_load_n(&vbm_replay_hold_since[0], __ATOMIC_RELAXED);
++    if (!since)
++        return 0;
++    if (vbm_now_ms() - since >= VBM_REPLAY_HOLD_MS) {
++        __atomic_store_n(&vbm_replay_hold_since[0], 0, __ATOMIC_RELAXED);
++        return 0;
++    }
++    return 1;
++}
++
++static void vbm_replay_hold_end(int chn)
++{
++    if (chn == 0)
++        __atomic_store_n(&vbm_replay_hold_since[0], 0, __ATOMIC_RELAXED);
++}
++#else
++#define vbm_replay_hold_arm(chn) ((void)0)
++#define vbm_replay_hold_active(chn) 0
++#define vbm_replay_hold_end(chn) ((void)0)
++#endif
++
+ static int vbm_pull_idle(int chn)
+ {
++    if (vbm_replay_hold_active(chn))
++        return 0;
+     uint32_t last = __atomic_load_n(&vbm_last_pull_ms[chn], __ATOMIC_RELAXED);
+ 
+     return vbm_now_ms() - last >= VBM_PULL_IDLE_MS;
+@@ -2222,6 +2293,8 @@
+     pool = vbm_instance[chn];
+     if (!pool || !pool->buf_in_userspace || pool->ext)
+         return 0;
++    if (vbm_replay_hold_active(chn))
++        return pool->queue_count > 0 ? -1 : 0;
+     pthread_mutex_lock(&pool->queue_mutex);
+     n = pool->queue_count;
+     age = vbm_now_ms() - vbm_publish_ms[chn];
+@@ -2348,6 +2421,8 @@
+     pool = vbm_instance[chn];
+     if (!pool || !pool->buf_in_userspace || pool->ext)
+         return -1;
++    if (vbm_replay_hold_active(chn))
++        keep_ready = pool->frame_count;     /* keep every replayed frame */
+     want = pool->frame_count < VBM_DRIVER_MIN ? pool->frame_count : VBM_DRIVER_MIN;
+     for (;;) {
+         int old = -1, i;
+@@ -2638,6 +2713,7 @@
+         }
+         return -1;
+     }
++    vbm_replay_hold_arm(chn);   /* first ch0 dequeue: a pre-roll replay may be coming in */
+     if (idx < 0 || idx >= pool->frame_count) {
+         static unsigned int bad_idx;
+ 
+@@ -3066,6 +3142,7 @@
+     defined(PLATFORM_T21) || defined(PLATFORM_T30)
+     __atomic_store_n(&vbm_last_pull_ms[chn], vbm_now_ms(), __ATOMIC_RELAXED);
+ #endif
++    vbm_replay_hold_end(chn);   /* the encoder is pulling now */
+ 
+     /* Get next available frame from queue */
+     pthread_mutex_lock(&pool->queue_mutex);
