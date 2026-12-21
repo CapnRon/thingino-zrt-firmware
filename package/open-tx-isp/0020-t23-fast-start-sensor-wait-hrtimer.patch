@@ -1,0 +1,14 @@
+diff -ruN a/driver/t23/tx_isp_t23_fast_start.inc b/driver/t23/tx_isp_t23_fast_start.inc
+--- a/driver/t23/tx_isp_t23_fast_start.inc	2026-12-22 01:34:38.449044479 +0800
++++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-22 01:34:38.476161141 +0800
+@@ -717,7 +717,9 @@
+ 			printk(KERN_ERR "t23: fast_start: no sensor after 10 s, not primed\n");
+ 			goto done;
+ 		}
+-		msleep(5);
++		/* ZRT: msleep(5) at HZ=100 slept 10-20 ms, so the prime started up to ~10 ms late and
++		 * missed the SPL-started sensor's next frame (one 40 ms frame later); hrtimer sleep */
++		usleep_range(500, 1000);
+ 	}
+ 	printk(KERN_NOTICE "t23-ks: sensor subdev ready\n");
+ 	t23_fs_cmdline();

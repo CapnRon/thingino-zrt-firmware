@@ -1,0 +1,22 @@
+diff -ruN a/driver/t23/tx_isp_t23_fast_start.inc b/driver/t23/tx_isp_t23_fast_start.inc
+--- a/driver/t23/tx_isp_t23_fast_start.inc	2026-12-22 01:22:51.047909545 +0800
++++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-22 01:22:51.058810273 +0800
+@@ -845,11 +845,15 @@
+ 	complete_all(&t23_fs_done);
+ 	if (t23_fs_primed) {
+ 		/* first done frame of the primed queue (frame_chan_event counts +0x224) */
++		/* ZRT: sleep on the frame-done queue (frame_chan_event wakes it, as for keep-fed).  msleep(1)
++		 * at HZ=100 slept 10-20 ms, so the first frame was seen up to ~20 ms late and the copy below
++		 * (newest buffer) could already be the second sensor frame. */
+ 		while (!FC32(chan, 0x224) && !kthread_should_stop() && time_before(jiffies, t0 + 15 * HZ))
+-			msleep(1);
++			wait_event_timeout(*(wait_queue_head_t *)FCP(chan, 0x228),
++					   FC32(chan, 0x224) || kthread_should_stop(), HZ / 10);
+ 		if (FC32(chan, 0x224)) {
+-			printk(KERN_NOTICE "t23: fast_start: first ch0 frame %u ms after load\n",
+-			       jiffies_to_msecs(jiffies - t0));
++			printk(KERN_NOTICE "t23: fast_start: first ch0 frame %u ms after load (done=%u)\n",
++			       jiffies_to_msecs(jiffies - t0), (uint)FC32(chan, 0x224));
+ 			/* ZRT: freeze the earliest frames in kernel memory (the rmem window
+ 			 * after the primed pool is reused by the application allocator).
+ 			 * The vendor frame path records the last written buffer address in
