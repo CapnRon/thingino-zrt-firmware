@@ -31,19 +31,24 @@ case "$1" in
 		fi
 		klog "rmr conf ready"
 		if [ "$REPLAY" != 1 ]; then
-			# wait (<= 3 s) for the kernel's preroll_done=1, polling every 10 ms
-			i=0; d=0
+			# Stream: start as soon as the kernel has frame 0 (preroll_count >= 1) and let zrt-preroll
+			# encode each later frame as it is captured (-s), instead of waiting for preroll_done.
+			i=0; c=0; d=0
+			read -r c < $FSP/preroll_count 2>/dev/null || c=1
 			read -r d < $FSP/preroll_done 2>/dev/null || d=1
-			while [ "$d" = 0 ] && [ $i -lt 300 ]; do
-				sleep 0.01; i=$((i+1)); read -r d < $FSP/preroll_done 2>/dev/null || d=1
+			while [ "${c:-0}" = 0 ] && [ "$d" = 0 ] && [ $i -lt 300 ]; do
+				sleep 0.01; i=$((i+1))
+				read -r c < $FSP/preroll_count 2>/dev/null || c=1
+				read -r d < $FSP/preroll_done 2>/dev/null || d=1
 			done
-			[ $i -gt 0 ] && klog "preroll wait ${i}x10ms"
-			NFR=1; read -r NFR < $FSP/preroll_count 2>/dev/null
+			[ $i -gt 0 ] && klog "preroll frame 0 wait ${i}x10ms"
+			# frames to expect: the slots the kernel was asked for (it may stop with fewer)
+			NFR=1; read -r NFR < $FSP/preroll_frames 2>/dev/null
 			[ "$NFR" -ge 1 ] 2>/dev/null || NFR=1
 			if [ -x /usr/bin/zrt-preroll ] && [ -r /proc/tx_isp_snapshot ]; then
 				echo "f00aaraptor: zrt-preroll exec" > /dev/kmsg
 				# -r: zrt-preroll frees the kernel buffer as soon as it has read the frames
-				if /usr/bin/zrt-preroll -r -q 30 -n "$NFR" -d $((EVERY * 40000)) -o "$PRE" >>"$RAMDIR/preroll.log" 2>&1 && [ -s "$PRE" ]; then
+				if /usr/bin/zrt-preroll -s -r -q 30 -n "$NFR" -d $((EVERY * 40000)) -o "$PRE" >>"$RAMDIR/preroll.log" 2>&1 && [ -s "$PRE" ]; then
 					klog "preroll encoded ($NFR frames)"
 				else
 					rm -f "$PRE"; cp "$RAMCONF.base" "$RAMCONF"

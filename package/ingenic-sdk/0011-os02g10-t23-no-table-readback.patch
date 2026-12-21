@@ -1,0 +1,36 @@
+diff -ruN a/3.10.14/sensor-src/t23/os02g10.c b/3.10.14/sensor-src/t23/os02g10.c
+--- a/3.10.14/sensor-src/t23/os02g10.c	2026-12-21 08:18:30.474192835 +0800
++++ b/3.10.14/sensor-src/t23/os02g10.c	2026-12-21 08:19:01.885499334 +0800
+@@ -419,7 +419,7 @@
+ 	return ret;
+ }
+ 
+-static int sensor_read_array(struct tx_isp_subdev *sd, struct regval_list *vals)
++static int __maybe_unused sensor_read_array(struct tx_isp_subdev *sd, struct regval_list *vals)
+ {
+ 	int ret;
+ 	unsigned char val;
+@@ -568,8 +568,14 @@
+ 	sensor->video.mbus.colorspace = wsize->colorspace;
+ 	sensor->video.fps = wsize->fps;
+ 
++	printk(KERN_WARNING "os02g10-ks: init table start\n");	/* DEBUG ZRT stamp */
+ 	ret = sensor_write_array(sd, wsize->regs);
+-	ret = sensor_read_array(sd, wsize->regs);
++	printk(KERN_WARNING "os02g10-ks: init table written ret=%d\n", ret);	/* DEBUG ZRT stamp */
++	/*
++	 * ZRT fast start: the stock driver read the whole table back here (110
++	 * more I2C transfers plus a msleep(5), 20 ms at HZ=100) and never
++	 * compared the values; the result only went to pr_debug.
++	 */
+ 	if (ret)
+ 		return ret;
+ 	ret = tx_isp_call_subdev_notify(sd, TX_ISP_EVENT_SYNC_SENSOR_ATTR, &sensor->video);
+@@ -583,6 +589,7 @@
+ 	int ret = 0;
+ 
+ 	if (enable) {
++		printk(KERN_WARNING "os02g10-ks: s_stream on\n");	/* DEBUG ZRT stamp */
+ 		ret = sensor_write_array(sd, sensor_stream_on);
+ 		pr_debug("%s stream on\n", SENSOR_NAME);
+ 	}

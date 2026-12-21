@@ -1,0 +1,31 @@
+diff -ruN a/driver/t23/tx_isp_t23_fast_start.inc b/driver/t23/tx_isp_t23_fast_start.inc
+--- a/driver/t23/tx_isp_t23_fast_start.inc	2026-12-21 07:18:21.509638075 +0800
++++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-21 07:18:30.720694410 +0800
+@@ -60,6 +60,7 @@
+  * late encoder (or the host) can persist/transcode it after boot.  One frame,
+  * taken when the first primed buffer completes; /proc/tx_isp_snapshot streams it.
+  */
++#include <linux/dma-mapping.h>	/* dma_cache_sync: cached pre-roll copy */
+ #define T23_FS_PHYS(x)		((void *)((unsigned long)(x) | 0x80000000UL))
+ module_param_named(fs_snap_paddr, t23_fs_snap_paddr, uint, 0444);
+ MODULE_PARM_DESC(fs_snap_paddr, "fast_start: physical address of the raw first-frame snapshot (0 = none)");
+@@ -427,8 +428,17 @@
+ 		r = -EINVAL;		/* cannot requeue an unknown buffer */
+ 		goto out;
+ 	}
+-	if (dst)
+-		memcpy(dst, (void *)((unsigned long)(addr + (uint)idx * size) | 0xA0000000UL), size);
++	if (dst) {
++		/* ZRT: cached copy.  An uncached (KSEG1) read of the 3 MB frame took ~0.1-0.2 s of CPU with
++		 * t23_fs_snap_lock held.  Invalidate before (the ISP wrote it by DMA; no stale lines from an
++		 * earlier cached read of this slot) and after (leave no cached lines of the ring behind for
++		 * the streamer, which reads these buffers later). */
++		void *src = (void *)((unsigned long)(addr + (uint)idx * size) | 0x80000000UL);
++
++		dma_cache_sync(NULL, src, size, DMA_FROM_DEVICE);
++		memcpy(dst, src, size);
++		dma_cache_sync(NULL, src, size, DMA_FROM_DEVICE);
++	}
+ 	r = idx;
+ 	for (tries = 0; tries < 3; tries++) {
+ 		memset(b, 0, sizeof(b));

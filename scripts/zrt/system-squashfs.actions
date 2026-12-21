@@ -1,0 +1,6 @@
+# mksquashfs -action-file for the ZRT system image.
+# Files zrt-preroll needs on the wake path are stored uncompressed: a cold xz
+# read runs at ~3.7 MB/s on the T23 (CPU bound, one decompressor lock in 3.10
+# squashfs) versus ~14 MB/s for a plain SFC read. Costs ~396 KB of the system
+# slot. Add files only while system.squashfs stays under ZRT_SYSTEM_MAX.
+uncompressed@name(libimp.so) || name(libatomic.so.1.2.0) || name(zrt-preroll)

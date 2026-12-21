@@ -80,7 +80,8 @@ $(ZRT_SYSTEM): $(ZRT_IMAGES)/rootfs.cpio
 	@MKSQ=$$(for p in $(OUTPUT_DIR)/per-package/host-squashfs/host/bin/mksquashfs $(HOST_DIR)/bin/mksquashfs; do \
 		[ -x "$$p" ] && { echo "$$p"; break; }; done); \
 	[ -n "$$MKSQ" ] || { echo "zrt: mksquashfs not found" >&2; exit 1; }; \
-	$$MKSQ $(OUTPUT_DIR)/target $@ -comp xz -b 131072 -noappend -all-root -quiet
+	$$MKSQ $(OUTPUT_DIR)/target $@ -comp xz -b 131072 -noappend -all-root -quiet \
+		-action-file $(BR2_EXTERNAL)/scripts/zrt/system-squashfs.actions
 	@sz=$$(stat -c%s $@); echo "zrt: system.squashfs $$sz bytes (max $(ZRT_SYSTEM_MAX))"; \
 		if [ $$sz -gt $(ZRT_SYSTEM_MAX) ]; then \
 			echo "zrt: system.squashfs too large for its slot" >&2; exit 1; fi

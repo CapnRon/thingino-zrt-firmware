@@ -32,7 +32,7 @@ if [ -e /sys/module/tx_isp_t23 ]; then
 else
 	ls -l /lib/modules/tx-isp-t23.ko 2>&1
 	SEED=$(/bin/zrt-seed get 2>/dev/null)
-	insmod /lib/modules/tx-isp-t23.ko fast_start=1 sensor_session_reinit=0 preroll_frames=2 preroll_every=3 preroll_replay=0 $SEED || \
+	insmod /lib/modules/tx-isp-t23.ko fast_start=1 sensor_session_reinit=0 preroll_frames=4 preroll_every=3 preroll_replay=0 $SEED || \
 		echo "zrt-init: tx-isp insmod failed rc=$?"
 fi
 # The sensor module and its IQ are also in the initramfs: bind the sensor
@@ -72,6 +72,10 @@ mount -t squashfs -o ro /dev/$sysblk /system || die "mount $sysblk (system)"
 	# subshell $$ is PID 1).
 	PRIO="/bin/busybox nice -n 19"
 	echo "zrt-i: prefetch start (nice 19)" >&3
+	# zrt-preroll's set first (stored uncompressed in the squashfs, see
+	# scripts/zrt/system-squashfs.actions), then the rest of the live path.
+	# ONE process, exec'd before switch_root: switch_root deletes the
+	# initramfs /bin/busybox, so a second exec from here would fail at once.
 	$PRIO /bin/busybox cat $S/lib/libimp.so $S/lib/libatomic.so.1.2.0 $S/bin/zrt-preroll \
 	    $S/bin/rvd $S/lib/librss_common.so $S/lib/librss_ipc.so $S/lib/libalog.so \
 	    $S/bin/rmr $S/share/sensor/os02g10-t23.bin >/dev/null 2>&1

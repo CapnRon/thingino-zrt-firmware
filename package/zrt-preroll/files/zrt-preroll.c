@@ -5,6 +5,9 @@
  *
  * usage: zrt-preroll [-i snapshot] [-o out.h264] [-q qp] [-w 1920] [-h 1080] [-t ts_us]
  *                    [-n frames] [-d delta_us] [-r]
+ *   -s: stream: start at frame 0 and read each frame as soon as the kernel has copied it
+ *       (preroll_count), so the encode runs during the capture; stops early if the capture
+ *       ends with fewer frames (preroll_done).  Implies /proc/tx_isp_preroll.
  *   -r: release the kernel pre-roll buffer (write 1 to /proc/tx_isp_preroll) as soon as the
  *       last frame is read, so the kernel frees it while the encoder is still working.
  *   -n N: read up to N consecutive frames from the input (default /proc/tx_isp_snapshot for 1,
@@ -20,6 +23,7 @@
 #include <stdint.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/types.h>
 #include <fcntl.h>
 #include <stdarg.h>
 
@@ -71,11 +75,53 @@ static long meminfo_kb(const char *key)
     return v;
 }
 
+#define FSP "/sys/module/tx_isp_t23/parameters/"
+static long read_param(const char *name)
+{
+    char path[96], b[24];
+    int fd;
+    ssize_t n;
+
+    snprintf(path, sizeof(path), FSP "%s", name);
+    fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    n = read(fd, b, sizeof(b) - 1);
+    close(fd);
+    if (n <= 0)
+        return -1;
+    b[n] = 0;
+    return strtol(b, NULL, 10);
+}
+
+/* Stream mode: wait (<= 3 s) until the kernel has copied frame fi.  Returns 1 when it is there,
+ * 0 when the capture ended without it (or the buffer was released). */
+static int wait_frame(int fi)
+{
+    double end = now_ms() + 3000.0;
+
+    for (;;) {
+        long cnt = read_param("preroll_count");
+
+        if (cnt > fi)
+            return 1;
+        if (cnt <= 0 && fi > 0)
+            return 0;		/* released meanwhile */
+        if (read_param("preroll_done") == 1) {
+            cnt = read_param("preroll_count");
+            return cnt > fi;
+        }
+        if (now_ms() > end)
+            return 0;
+        usleep(2000);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *in_path = "/proc/tx_isp_snapshot";
     const char *out_path = "/tmp/preroll.h264";
-    int qp = 24, w = 1920, h = 1080, opt, nframes = 1, fi, encoded = 0, in_set = 0, release = 0;
+    int qp = 24, w = 1920, h = 1080, opt, nframes = 1, fi, encoded = 0, in_set = 0, release = 0, stream = 0;
     long long ts = 0, dts = 40000;
     uint32_t size, got = 0;
     void *vbm;
@@ -91,7 +137,7 @@ int main(int argc, char **argv)
     int rc;
 
     ks("main");
-    while ((opt = getopt(argc, argv, "i:o:q:w:h:t:n:d:r")) != -1) {
+    while ((opt = getopt(argc, argv, "i:o:q:w:h:t:n:d:rs")) != -1) {
         switch (opt) {
         case 'i': in_path = optarg; in_set = 1; break;
         case 'o': out_path = optarg; break;
@@ -102,6 +148,7 @@ int main(int argc, char **argv)
         case 'n': nframes = atoi(optarg); break;
         case 'd': dts = atoll(optarg); break;
         case 'r': release = 1; break;
+        case 's': stream = 1; break;
         default: return 2;
         }
     }
@@ -109,7 +156,7 @@ int main(int argc, char **argv)
         nframes = 1;
     if (nframes > 8)
         nframes = 8;
-    if (nframes > 1 && !in_set)
+    if ((nframes > 1 || stream) && !in_set)
         in_path = "/proc/tx_isp_preroll";
     /* frame-channel layout: width * 16-aligned height * 3/2, same as the live VBs */
     size = (uint32_t)w * (((uint32_t)h + 15u) & ~15u) * 3u / 2u;
@@ -160,6 +207,16 @@ int main(int argc, char **argv)
         }
 
         for (fi = 0; fi < nframes; fi++) {
+            if (stream) {
+                if (!wait_frame(fi)) {
+                    fprintf(stderr, "frame %d: not captured, stopping\n", fi);
+                    ks("frame %d not captured, stopping", fi);
+                    break;
+                }
+                /* the proc file serves count*size bytes; reopen-free: clear the EOF it may have hit */
+                clearerr(f);
+                fseek(f, (long)fi * (long)raw, SEEK_SET);
+            }
             got = 0;
             while (got < raw) {
                 size_t r = fread((uint8_t *)vbm + got, 1, raw - got, f);
@@ -175,18 +232,34 @@ int main(int argc, char **argv)
              * luma rows).  YuvEncode wants PACKED NV12 for heights that are not a multiple of 16
              * (chroma right after w * h luma bytes) and re-aligns it itself. */
             ks("frame %d read", fi);
-            if (release && fi == nframes - 1) {
+            if (release && (fi == nframes - 1 ||
+                            (stream && read_param("preroll_done") == 1 && read_param("preroll_count") <= fi + 1))) {
                 /* every frame is in our buffer now: let the kernel free its copy while we encode */
-                FILE *rp;
+                pid_t pid;
 
                 fclose(f);
                 f = NULL;
-                rp = fopen("/proc/tx_isp_preroll", "w");
-                if (rp) {
-                    fputs("1", rp);
-                    fclose(rp);
+                /* The kernel's release write sleeps 50 ms (grace period) before vfree: do it in a child
+                 * so the last encode does not wait for it.  _exit: no atexit/libimp teardown there. */
+                pid = fork();
+                if (pid == 0) {
+                    int rfd = open("/proc/tx_isp_preroll", O_WRONLY);
+
+                    if (rfd >= 0) {
+                        if (write(rfd, "1", 1) < 0) { /* nothing to do */ }
+                        close(rfd);
+                    }
+                    _exit(0);
                 }
-                ks("kernel pre-roll released");
+                if (pid < 0) {
+                    int rfd = open("/proc/tx_isp_preroll", O_WRONLY);
+
+                    if (rfd >= 0) {
+                        if (write(rfd, "1", 1) < 0) { /* nothing to do */ }
+                        close(rfd);
+                    }
+                }
+                ks("kernel pre-roll release %s", pid > 0 ? "handed to a child" : "done inline");
             }
             if (ah != (uint32_t)h)
                 memmove((uint8_t *)vbm + (size_t)w * h, (uint8_t *)vbm + (size_t)w * ah, (size_t)w * h / 2u);
