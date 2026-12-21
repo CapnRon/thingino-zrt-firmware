@@ -26,6 +26,15 @@ fi
 cp -f "$BASE" "$OUT"
 "$GEN" --update --tag_path "$OUT" --cmdline "$CMDLINE" --env "$ENV" --bootinfo "$BOOTINFO" >/dev/null
 
+# SPL sensor start: the sensor segment gets the open kernel driver's init
+# table, and the riscv_fw slot is left empty (below), so the SPL programs the
+# sensor itself and the kernel adopts it streaming.  Before the mirror step,
+# so that the backup half gets the same list.
+SENSREGS="$(dirname "$0")/os02g10-sens-regs.txt"
+if [ -f "$SENSREGS" ]; then
+	python3 "$(dirname "$0")/zrt_sens_patch.py" "$OUT" "$SENSREGS"
+fi
+
 # --update only rewrites the primary info segment (and the backup fwinfo),
 # leaving the backup CMDL/ENVI/BTIF/USR0 stale, which the SPL reports as
 # "Invalid tag head".  Mirror the primary info exactly as --create does:
@@ -45,7 +54,17 @@ PY
 # Open RISC-V stub into the riscv_fw slot (tag+64K); wipes the vendor firmware
 # the factory base tag carries there.  Skipped if the stub image is missing.
 RVFW="$(dirname "$0")/../../package/zrt-rvfw/files/rvfw.bin"
-if [ -f "$RVFW" ]; then
+if [ -f "$SENSREGS" ]; then
+	# no firmware: erase the slot up to the sensor settings (tag+0x2a000)
+	python3 - "$OUT" <<'PY'
+import sys
+p = sys.argv[1]
+b = bytearray(open(p, "rb").read())
+b[0x10000:0x2a000] = b"\xff" * (0x2a000 - 0x10000)
+open(p, "wb").write(b)
+print("riscv_fw slot erased (SPL programs the sensor)")
+PY
+elif [ -f "$RVFW" ]; then
 	python3 "$(dirname "$0")/zrt_rv_patch.py" "$OUT" "$RVFW"
 fi
 

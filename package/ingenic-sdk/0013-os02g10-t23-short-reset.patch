@@ -1,0 +1,20 @@
+diff -ruN a/3.10.14/sensor-src/t23/os02g10.c b/3.10.14/sensor-src/t23/os02g10.c
+--- a/3.10.14/sensor-src/t23/os02g10.c	2026-12-21 21:43:56.264723132 +0800
++++ b/3.10.14/sensor-src/t23/os02g10.c	2026-12-21 21:43:56.283673101 +0800
+@@ -741,12 +741,13 @@
+ 	if (reset_gpio != -1) {
+ 		ret = private_gpio_request(reset_gpio,"sensor_reset");
+ 		if (!ret) {
++			/* ZRT fast start: short reset pulse (was 5/20/20 ms) */
+ 			private_gpio_direction_output(reset_gpio, 1);
+-			zrt_sleep_ms(5);
++			zrt_sleep_ms(1);
+ 			private_gpio_direction_output(reset_gpio, 0);
+-			zrt_sleep_ms(20);
++			zrt_sleep_ms(2);
+ 			private_gpio_direction_output(reset_gpio, 1);
+-			zrt_sleep_ms(20);
++			zrt_sleep_ms(5);
+ 		} else {
+ 			ISP_ERROR("gpio request fail %d\n",reset_gpio);
+ 		}

@@ -1,0 +1,49 @@
+diff -ruN a/3.10.14/sensor-src/t23/os02g10.c b/3.10.14/sensor-src/t23/os02g10.c
+--- a/3.10.14/sensor-src/t23/os02g10.c	2026-12-21 23:08:06.227661255 +0800
++++ b/3.10.14/sensor-src/t23/os02g10.c	2026-12-21 23:08:06.238637341 +0800
+@@ -71,6 +71,10 @@
+ MODULE_PARM_DESC(reset_gpio, "Reset GPIO NUM");
+ 
+ static int pwdn_gpio = -1;
++/* ZRT fast start: the SPL already powered and reset the sensor; try it without a reset first */
++static int zrt_noreset;
++module_param(zrt_noreset, int, S_IRUGO);
++MODULE_PARM_DESC(zrt_noreset, "Skip the reset pulse when the sensor already answers");
+ module_param(pwdn_gpio, int, S_IRUGO);
+ MODULE_PARM_DESC(pwdn_gpio, "Power down GPIO NUM");
+ 
+@@ -738,7 +742,25 @@
+ 	unsigned int ident = 0;
+ 	int ret = ISP_SUCCESS;
+ 
+-	if (reset_gpio != -1) {
++	if (zrt_noreset && reset_gpio != -1 && pwdn_gpio == -1 &&
++	    !private_gpio_request(reset_gpio, "sensor_reset")) {
++		/* keep the sensor out of reset as the SPL left it; page 0 for the ID registers */
++		private_gpio_direction_output(reset_gpio, 1);
++		ret = sensor_write(sd, 0xfd, 0x00);
++		if (!ret)
++			ret = sensor_detect(sd, &ident);
++		printk(KERN_WARNING "os02g10-ks: no-reset ident %s (ret=%d)\n",
++		       ret ? "failed, resetting" : "ok", ret);
++		if (!ret)
++			goto found;
++		/* fall back: the normal reset pulse below (the GPIO is ours already) */
++		private_gpio_direction_output(reset_gpio, 1);
++		zrt_sleep_ms(1);
++		private_gpio_direction_output(reset_gpio, 0);
++		zrt_sleep_ms(2);
++		private_gpio_direction_output(reset_gpio, 1);
++		zrt_sleep_ms(5);
++	} else if (reset_gpio != -1) {
+ 		ret = private_gpio_request(reset_gpio,"sensor_reset");
+ 		if (!ret) {
+ 			/* ZRT fast start: short reset pulse (was 5/20/20 ms) */
+@@ -769,6 +791,7 @@
+ 			  client->addr, client->adapter->name, SENSOR_NAME);
+ 		return ret;
+ 	}
++found:
+ 	ISP_WARNING("%s chip found @ 0x%02x (%s)\n",
+ 		    SENSOR_NAME, client->addr, client->adapter->name);
+ 	zrt_ident_val = ident;

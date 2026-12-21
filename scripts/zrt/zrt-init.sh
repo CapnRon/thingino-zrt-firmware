@@ -43,7 +43,10 @@ ls -l /lib/modules/sensor_os02g10_t23.ko /etc/sensor/os02g10-t23.bin 2>&1
 if [ -d /sys/bus/i2c/drivers/os02g10 ]; then
 	echo "zrt-init: os02g10 sensor built-in; skipping module insmod"
 else
-	insmod /lib/modules/sensor_os02g10_t23.ko || \
+	# the SPL programmed the sensor (zrt_sensor_us=): the driver adopts it
+	ADOPT=
+	grep -q ' zrt_sensor_us=' /proc/cmdline && ADOPT=zrt_adopt=1
+	insmod /lib/modules/sensor_os02g10_t23.ko zrt_noreset=1 $ADOPT || \
 		echo "zrt-init: sensor insmod failed rc=$?"
 fi
 

@@ -1,0 +1,56 @@
+diff -ruN a/3.10.14/sensor-src/t23/os02g10.c b/3.10.14/sensor-src/t23/os02g10.c
+--- a/3.10.14/sensor-src/t23/os02g10.c	2026-12-21 23:50:02.484274242 +0800
++++ b/3.10.14/sensor-src/t23/os02g10.c	2026-12-21 23:50:02.501227378 +0800
+@@ -75,6 +75,14 @@
+ static int zrt_noreset;
+ module_param(zrt_noreset, int, S_IRUGO);
+ MODULE_PARM_DESC(zrt_noreset, "Skip the reset pulse when the sensor already answers");
++/*
++ * ZRT fast start: the SPL already wrote the init table and the sensor streams
++ * (bootargs zrt_sensor_us=).  Skip the first table write; any reset here
++ * (the no-reset ident failing) cancels it.
++ */
++static int zrt_adopt;
++module_param(zrt_adopt, int, S_IRUGO);
++MODULE_PARM_DESC(zrt_adopt, "The SPL programmed the sensor: skip the first init table");
+ module_param(pwdn_gpio, int, S_IRUGO);
+ MODULE_PARM_DESC(pwdn_gpio, "Power down GPIO NUM");
+ 
+@@ -579,10 +587,17 @@
+ 	sensor->video.mbus.colorspace = wsize->colorspace;
+ 	sensor->video.fps = wsize->fps;
+ 
+-	printk(KERN_WARNING "os02g10-ks: init table start\n");	/* DEBUG ZRT stamp */
+-	mutex_lock(&zrt_sensor_lock);
+-	ret = sensor_write_array(sd, wsize->regs);
+-	mutex_unlock(&zrt_sensor_lock);
++	if (zrt_adopt == 1) {
++		/* once: a later init (session restart) writes the table again */
++		zrt_adopt = 2;
++		printk(KERN_WARNING "os02g10-ks: adopt: init table skipped, sensor programmed by the SPL\n");
++		ret = 0;
++	} else {
++		printk(KERN_WARNING "os02g10-ks: init table start\n");	/* DEBUG ZRT stamp */
++		mutex_lock(&zrt_sensor_lock);
++		ret = sensor_write_array(sd, wsize->regs);
++		mutex_unlock(&zrt_sensor_lock);
++	}
+ 	printk(KERN_WARNING "os02g10-ks: init table written ret=%d\n", ret);	/* DEBUG ZRT stamp */
+ 	/*
+ 	 * ZRT fast start: the stock driver read the whole table back here (110
+@@ -753,6 +768,7 @@
+ 		       ret ? "failed, resetting" : "ok", ret);
+ 		if (!ret)
+ 			goto found;
++		zrt_adopt = 0;
+ 		/* fall back: the normal reset pulse below (the GPIO is ours already) */
+ 		private_gpio_direction_output(reset_gpio, 1);
+ 		zrt_sleep_ms(1);
+@@ -761,6 +777,7 @@
+ 		private_gpio_direction_output(reset_gpio, 1);
+ 		zrt_sleep_ms(5);
+ 	} else if (reset_gpio != -1) {
++		zrt_adopt = 0;
+ 		ret = private_gpio_request(reset_gpio,"sensor_reset");
+ 		if (!ret) {
+ 			/* ZRT fast start: short reset pulse (was 5/20/20 ms) */
