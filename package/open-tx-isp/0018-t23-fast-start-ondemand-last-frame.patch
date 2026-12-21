@@ -1,0 +1,92 @@
+diff -ruN a/driver/t23/tx_isp_t23_fast_start.inc b/driver/t23/tx_isp_t23_fast_start.inc
+--- a/driver/t23/tx_isp_t23_fast_start.inc	2026-12-22 00:49:57.936738775 +0800
++++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-22 00:50:11.748879199 +0800
+@@ -77,6 +77,13 @@
+ static uint t23_fs_preroll_ms;
+ module_param_named(preroll_ms, t23_fs_preroll_ms, uint, 0444);
+ static uint t23_fs_preroll_done;
++/* ZRT on-demand last frame (preroll_ondemand=1): the timer fills slots-1 frames; the last slot is
++ * filled when userspace writes 'g' to /proc/tx_isp_preroll, with the newest completed frame at that
++ * moment (the encoder asks when it is ready for it, so it never waits for a capture). */
++static int t23_fs_preroll_ondemand;
++module_param_named(preroll_ondemand, t23_fs_preroll_ondemand, int, 0444);
++MODULE_PARM_DESC(preroll_ondemand, "fast_start: fill the last pre-roll slot on demand ('g' to /proc/tx_isp_preroll)");
++static uint t23_fs_pr_alloc;			/* slots in the vmalloc pre-roll buffer */
+ /*
+  * ZRT pre-roll replay (preroll_replay=1): the frames captured while the ISP is recycled are not encoded
+  * by a separate tool.  The first ch0 DQBUF of the streamer stops the capture and the stored frames are
+@@ -145,10 +152,52 @@
+  * pre-roll encoder and the snapshot persister have read what they need by then.  Injection into
+  * the first ch0 DQBUF is disabled first, and the buffer is only freed after a short grace period
+  * so a copy that already started can finish. */
++static int t23_fs_grab_newest(void)
++{
++	uint nrv = frame_channel_nrvbs ? (uint)frame_channel_nrvbs : 1;
++	uint k, size, lo, hi, a;
++	void *src;
++	int r = -EAGAIN;
++
++	/* feed_lock: keep-fed must not requeue (the ISP must not refill) the buffer while it is copied */
++	mutex_lock(&t23_fs_feed_lock);
++	mutex_lock(&t23_fs_snap_lock);
++	k = t23_fs_preroll_count;
++	size = t23_fs_snap_size;
++	lo = t23_fs_snap_paddr;
++	hi = lo + (nrv - 1) * size;
++	a = lastaddr[0];
++	if (!t23_fs_snap_buf || !t23_fs_feed_on || t23_fs_handoff || !size || k == 0 || k >= t23_fs_pr_alloc)
++		goto out;
++	if (a < lo || a > hi || (a - lo) % size) {
++		r = -EINVAL;
++		goto out;
++	}
++	src = T23_FS_PHYS(a);
++	dma_cache_sync(NULL, src, size, DMA_FROM_DEVICE);
++	memcpy((char *)t23_fs_snap_buf + (size_t)k * size, src, size);
++	dma_cache_sync(NULL, src, size, DMA_FROM_DEVICE);
++	t23_fs_preroll_count = k + 1;
++	r = 0;
++out:
++	mutex_unlock(&t23_fs_snap_lock);
++	mutex_unlock(&t23_fs_feed_lock);
++	printk(KERN_NOTICE "t23: fast_start: on-demand pre-roll frame %u: %d (buffer 0x%08x)\n", k, r, a);
++	return r;
++}
++
+ static ssize_t t23_fs_preroll_write(struct file *file, const char __user *buf, size_t n, loff_t *ppos)
+ {
+ 	void *b;
++	char c = 0;
++
++	if (n && get_user(c, buf))
++		return -EFAULT;
++	if (c == 'g') {
++		int r = t23_fs_grab_newest();
+ 
++		return r < 0 ? r : (ssize_t)n;
++	}
+ 	mutex_lock(&t23_fs_snap_lock);
+ 	if (t23_fs_replay_on && t23_fs_snap_buf && t23_fs_replay_next < t23_fs_pr_n) {
+ 		t23_fs_release_pending = 1;	/* the kernel frees it when the replay is over */
+@@ -847,6 +896,7 @@
+ 					t23_fs_snap_size = size;
+ 					t23_fs_snap_ms = jiffies_to_msecs(jiffies - t0);
+ 					t23_fs_preroll_count = 1;
++					t23_fs_pr_alloc = (uint)slots;
+ 					t23_fs_preroll_ms = t23_fs_snap_ms;
+ 					mutex_unlock(&t23_fs_snap_lock);
+ 					/* Frames 1..slots-1 are taken on a timer, every*40 ms apart (25 fps), from the
+@@ -861,10 +911,12 @@
+ 						unsigned long next = jiffies + step;
+ 						unsigned long end = jiffies + (unsigned long)slots * step + HZ / 2;
+ 						uint recycled = 0;
++						/* on demand: the last slot is left for t23_fs_grab_newest */
++						uint timed = (uint)slots - (t23_fs_preroll_ondemand && slots > 1 ? 1 : 0);
+ 
+ 						if (time_after(end, t0 + 3 * HZ))
+ 							end = t0 + 3 * HZ;
+-						while (copied < (uint)slots && !kthread_should_stop() && t23_fs_primed &&
++						while (copied < timed && !kthread_should_stop() && t23_fs_primed &&
+ 						       time_before(jiffies, end)) {
+ 							int take = time_after_eq(jiffies, next);
+ 							int r;

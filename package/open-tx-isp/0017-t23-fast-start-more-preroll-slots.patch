@@ -1,0 +1,14 @@
+diff -ruN a/driver/t23/tx_isp_t23_fast_start.inc b/driver/t23/tx_isp_t23_fast_start.inc
+--- a/driver/t23/tx_isp_t23_fast_start.inc	2026-12-22 00:37:46.794613011 +0800
++++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-22 00:37:46.806203188 +0800
+@@ -815,7 +815,9 @@
+ 					printk(KERN_NOTICE "t23: fast_start: pre-roll replay requested at run time\n");
+ 				}
+ 				if (slots < 1) slots = 1;
+-				if (slots > (t23_fs_replay_on ? T23_FS_PR_MAX : 4)) slots = t23_fs_replay_on ? T23_FS_PR_MAX : 4;
++				/* ZRT: up to T23_FS_PR_MAX copies also without replay (was 4); the
++				 * vmalloc below still falls back to fewer when RAM is short */
++				if (slots > T23_FS_PR_MAX) slots = T23_FS_PR_MAX;
+ 				if (every < 1) every = 1;
+ 				{
+ 					struct sysinfo si;

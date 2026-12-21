@@ -10,6 +10,8 @@
  *       ends with fewer frames (preroll_done).  Implies /proc/tx_isp_preroll.
  *   -r: release the kernel pre-roll buffer (write 1 to /proc/tx_isp_preroll) as soon as the
  *       last frame is read, so the kernel frees it while the encoder is still working.
+ *       If the kernel has preroll_ondemand=1, the last of the N frames is requested ('g' to
+ *       /proc/tx_isp_preroll) right before it is encoded: the newest frame the sensor delivered.
  *   -n N: read up to N consecutive frames from the input (default /proc/tx_isp_snapshot for 1,
  *         /proc/tx_isp_preroll for N > 1); frame 0 is coded as an IDR, the rest as P frames, all
  *         appended to one Annex B file (SPS+PPS only once).
@@ -121,7 +123,7 @@ int main(int argc, char **argv)
 {
     const char *in_path = "/proc/tx_isp_snapshot";
     const char *out_path = "/tmp/preroll.h264";
-    int qp = 24, w = 1920, h = 1080, opt, nframes = 1, fi, encoded = 0, in_set = 0, release = 0, stream = 0;
+    int qp = 24, w = 1920, h = 1080, opt, nframes = 1, fi, encoded = 0, in_set = 0, release = 0, stream = 0, ondemand = 0;
     long long ts = 0, dts = 40000;
     uint32_t size, got = 0;
     void *vbm;
@@ -206,7 +208,16 @@ int main(int argc, char **argv)
             return 1;
         }
 
+        ondemand = stream && nframes > 1 && read_param("preroll_ondemand") == 1;
         for (fi = 0; fi < nframes; fi++) {
+            if (ondemand && fi == nframes - 1) {
+                int gfd = open("/proc/tx_isp_preroll", O_WRONLY);
+                int ok = gfd >= 0 && write(gfd, "g", 1) == 1;
+
+                if (gfd >= 0)
+                    close(gfd);
+                ks("frame %d on-demand grab %s", fi, ok ? "ok" : "failed");
+            }
             if (stream) {
                 if (!wait_frame(fi)) {
                     fprintf(stderr, "frame %d: not captured, stopping\n", fi);
@@ -233,7 +244,8 @@ int main(int argc, char **argv)
              * (chroma right after w * h luma bytes) and re-aligns it itself. */
             ks("frame %d read", fi);
             if (release && (fi == nframes - 1 ||
-                            (stream && read_param("preroll_done") == 1 && read_param("preroll_count") <= fi + 1))) {
+                            (stream && !(ondemand && fi < nframes - 1) &&
+                             read_param("preroll_done") == 1 && read_param("preroll_count") <= fi + 1))) {
                 /* every frame is in our buffer now: let the kernel free its copy while we encode */
                 pid_t pid;
 
@@ -284,8 +296,19 @@ int main(int argc, char **argv)
             fwrite(out, 1, eo.outLen, of);
             encoded++;
         }
-        if (f)
+        if (f) {
             fclose(f);
+            if (release && stream) {
+                /* stopped before the release above (e.g. the on-demand grab failed): free it now */
+                int rfd = open("/proc/tx_isp_preroll", O_WRONLY);
+
+                if (rfd >= 0) {
+                    if (write(rfd, "1", 1) < 0) { /* nothing to do */ }
+                    close(rfd);
+                }
+                ks("kernel pre-roll release after stop");
+            }
+        }
         fclose(of);
         fprintf(stderr, "wrote %s (%d frame%s)\n", out_path, encoded, encoded == 1 ? "" : "s");
         rc = encoded ? 0 : 1;
