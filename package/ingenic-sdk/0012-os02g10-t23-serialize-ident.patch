@@ -1,0 +1,76 @@
+diff -ruN a/3.10.14/sensor-src/t23/os02g10.c b/3.10.14/sensor-src/t23/os02g10.c
+--- a/3.10.14/sensor-src/t23/os02g10.c	2026-12-21 08:55:57.412936313 +0800
++++ b/3.10.14/sensor-src/t23/os02g10.c	2026-12-21 08:56:32.405410979 +0800
+@@ -12,6 +12,13 @@
+ #include <linux/gpio.h>
+ #include <linux/clk.h>
+ #include <linux/proc_fs.h>
++#include <linux/mutex.h>
++
++/* ZRT fast start: see sensor_g_chip_ident() */
++static DEFINE_MUTEX(zrt_sensor_lock);
++static int zrt_ident_ok;
++static unsigned int zrt_ident_val;
++
+ #include <tx-isp-common.h>
+ #include <sensor-common.h>
+ 
+@@ -569,7 +576,9 @@
+ 	sensor->video.fps = wsize->fps;
+ 
+ 	printk(KERN_WARNING "os02g10-ks: init table start\n");	/* DEBUG ZRT stamp */
++	mutex_lock(&zrt_sensor_lock);
+ 	ret = sensor_write_array(sd, wsize->regs);
++	mutex_unlock(&zrt_sensor_lock);
+ 	printk(KERN_WARNING "os02g10-ks: init table written ret=%d\n", ret);	/* DEBUG ZRT stamp */
+ 	/*
+ 	 * ZRT fast start: the stock driver read the whole table back here (110
+@@ -692,9 +701,39 @@
+ 	return ret;
+ }
+ 
++/*
++ * ZRT fast start: the kernel prime thread and the sensor client probe (insmod)
++ * can both ask for the chip ident.  Run them one at a time, never during the
++ * init table (the table switches the register page, so an ident read there
++ * fails), and keep the first good ident: the reset GPIO stays requested after
++ * the first run, so a second run could not reset the sensor anyway.
++ */
++static int sensor_g_chip_ident_locked(struct tx_isp_subdev *sd,
++				      struct tx_isp_chip_ident *chip);
++
+ static int sensor_g_chip_ident(struct tx_isp_subdev *sd,
+ 				struct tx_isp_chip_ident *chip)
+ {
++	int ret;
++
++	mutex_lock(&zrt_sensor_lock);
++	if (zrt_ident_ok) {
++		if (chip) {
++			memcpy(chip->name, SENSOR_NAME, sizeof(SENSOR_NAME));
++			chip->ident = zrt_ident_val;
++			chip->revision = SENSOR_VERSION;
++		}
++		ret = 0;
++	} else {
++		ret = sensor_g_chip_ident_locked(sd, chip);
++	}
++	mutex_unlock(&zrt_sensor_lock);
++	return ret;
++}
++
++static int sensor_g_chip_ident_locked(struct tx_isp_subdev *sd,
++				      struct tx_isp_chip_ident *chip)
++{
+ 	struct i2c_client *client = tx_isp_get_subdevdata(sd);
+ 	unsigned int ident = 0;
+ 	int ret = ISP_SUCCESS;
+@@ -731,6 +770,8 @@
+ 	}
+ 	ISP_WARNING("%s chip found @ 0x%02x (%s)\n",
+ 		    SENSOR_NAME, client->addr, client->adapter->name);
++	zrt_ident_val = ident;
++	zrt_ident_ok = 1;
+ 	if (chip) {
+ 		memcpy(chip->name, SENSOR_NAME, sizeof(SENSOR_NAME));
+ 		chip->ident = ident;
