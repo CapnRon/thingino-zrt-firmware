@@ -1,0 +1,76 @@
+diff -ruN a/driver/t23/tx_isp_t23_fast_start.inc b/driver/t23/tx_isp_t23_fast_start.inc
+--- a/driver/t23/tx_isp_t23_fast_start.inc	2026-12-21 14:27:56.295851704 +0800
++++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-21 14:27:56.309531918 +0800
+@@ -101,6 +101,17 @@
+ module_param_named(preroll_t0_us, t23_fs_preroll_t0_us, uint, 0444);
+ static uint t23_fs_replay_next;			/* next stored frame to hand out */
+ static int t23_fs_handoff;			/* the streamer's first ch0 DQBUF was seen */
++/*
++ * ZRT keep-fed: after the non-replay pre-roll the prime thread keeps requeuing completed channel 0 buffers
++ * (no copy) until the streamer's first ch0 DQBUF.  Without it the ISP has no buffer from the last pre-roll
++ * frame until the streamer requeues, the streamer's first DQBUFs return frames from the pre-roll era, and
++ * its first new frame is the one after the next frame start (measured 1.105 s instead of ~1.06 s).
++ */
++static int t23_fs_keep_fed;
++module_param_named(preroll_keep_fed, t23_fs_keep_fed, int, 0444);
++MODULE_PARM_DESC(preroll_keep_fed, "fast_start: keep requeuing ch0 buffers after the pre-roll until the streamer's first DQBUF (1 = on)");
++static int t23_fs_feed_on;
++static DEFINE_MUTEX(t23_fs_feed_lock);
+ static int t23_fs_release_pending;		/* userspace asked to free the buffer while a replay is pending */
+ module_param_named(preroll_done, t23_fs_preroll_done, uint, 0444);
+ MODULE_PARM_DESC(preroll_done, "fast_start: 1 once the pre-roll capture has finished (userspace waits for it)");
+@@ -569,6 +580,16 @@
+ /* the streamer's first ch0 DQBUF: stop the capture (wait for the thread's current recycle step) */
+ static void t23_fs_dqbuf_enter(uintptr_t chan)
+ {
++	if (t23_fs_feed_on && !t23_fs_handoff && !(t23_fs_task && current == t23_fs_task) &&
++	    FC32(chan, 0x2c0) == 0) {
++		/* keep-fed: stop the prime thread before the streamer's first dequeue (wait for its step) */
++		t23_fs_handoff = 1;
++		mutex_lock(&t23_fs_feed_lock);
++		mutex_unlock(&t23_fs_feed_lock);
++		printk(KERN_NOTICE "t23: fast_start: streamer took channel 0 (keep-fed), done=%u\n",
++		       FC32(chan, 0x224));
++		return;
++	}
+ 	if (!t23_fs_replay_on || t23_fs_handoff || (t23_fs_task && current == t23_fs_task) || FC32(chan, 0x2c0) != 0)
+ 		return;
+ 	t23_fs_handoff = 1;
+@@ -878,6 +899,37 @@
+ 					t23_fs_preroll_done = 1;
+ 					printk(KERN_NOTICE "t23: fast_start: pre-roll %u/%d frames (every %d, ring 0x%08x..0x%08x) at %u ms after load\n",
+ 					       copied, slots, every, lo, hi, t23_fs_snap_ms);
++					if (t23_fs_keep_fed && !t23_fs_replay_on) {
++						/* requeue only when every buffer is done: the newest frame waits in the
++						 * done list for the streamer and the ISP is never without a buffer */
++						unsigned long fend = t0 + 5 * HZ;
++						uint fed = 0;
++						int r = 0;
++
++						t23_fs_feed_on = 1;
++						while (!kthread_should_stop() && t23_fs_primed && !t23_fs_handoff &&
++						       time_before(jiffies, fend)) {
++							wait_event_timeout(*(wait_queue_head_t *)FCP(chan, 0x228),
++									   FC32(chan, 0x224) >= nrv || t23_fs_handoff ||
++									   !t23_fs_primed || kthread_should_stop(),
++									   HZ / 10);
++							mutex_lock(&t23_fs_feed_lock);
++							if (t23_fs_handoff || !t23_fs_primed) {
++								mutex_unlock(&t23_fs_feed_lock);
++								break;
++							}
++							r = FC32(chan, 0x224) >= nrv ?
++							    t23_fs_recycle(chan, addr, size, NULL, NULL, NULL) : -EAGAIN;
++							mutex_unlock(&t23_fs_feed_lock);
++							if (r >= 0)
++								fed++;
++							else if (r != -EAGAIN)
++								break;
++						}
++						t23_fs_feed_on = 0;
++						printk(KERN_NOTICE "t23: fast_start: keep-fed requeued %u buffers, handoff=%d primed=%d r=%d at %u ms after load\n",
++						       fed, t23_fs_handoff, t23_fs_primed, r, jiffies_to_msecs(jiffies - t0));
++					}
+ 				} else {
+ 					printk(KERN_ERR "t23: fast_start: vmalloc(%u) failed for the pre-roll\n",
+ 					       (uint)((size_t)size * slots));

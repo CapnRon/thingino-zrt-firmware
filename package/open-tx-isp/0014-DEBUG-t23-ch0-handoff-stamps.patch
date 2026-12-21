@@ -1,0 +1,113 @@
+--- a/driver/t23/tx_isp_t23_core.c	2026-12-21 14:19:15.961089643 +0800
++++ b/driver/t23/tx_isp_t23_core.c	2026-12-21 14:19:16.023867011 +0800
+@@ -13469,6 +13469,12 @@
+ static int frame_channel_nrvbs;
+ static int t23_fs_ignore(int slot, uintptr_t chan, int limit);
+ static void t23_fs_dqbuf_enter(uintptr_t chan);
++/* DEBUG ZRT handoff-stamps: channel 0 events once user space (rvd) touches channel 0 */
++static int t23_hs_n;
++static int t23_hs_armed;
++#define T23_HS_MAX 40
++#define T23_HS(fmt, ...) do { if (t23_hs_armed && t23_hs_n < T23_HS_MAX) { t23_hs_n++; \
++	printk(KERN_WARNING "t23-hs: " fmt "\n", ##__VA_ARGS__); } } while (0)
+ static void t23_fs_dqbuf_replay(uintptr_t chan, uint32_t *b);
+ static int t23_fs_sstream_skip(void);
+ static void t23_fs_start(void);
+@@ -42366,6 +42372,8 @@
+ 		if (slot < 3 && ((uint8_t *)&isp_day_night_switch_drop_frame_cnt)[slot] != 0) {
+ 			/* day/night switch: drop the frame, requeue the buffer */
+ 			((uint8_t *)&isp_day_night_switch_drop_frame_cnt)[slot]--;
++			if (slot == 0)
++				T23_HS("ch0 frame DROPPED (day/night)");
+ 			if (slot == 0 && vb == (uintptr_t)ch0_pre_dequeue_vb)
+ 				goto out;
+ 			FC32(node, 4) = FC32(ch, 0x214);	/* list_add_tail(node, queued) */
+@@ -42383,6 +42391,9 @@
+ 		FC32(FC32(ch, 0x220), 0) = node + 8;
+ 		FC32(ch, 0x220) = node + 8;
+ 		FC32(ch, 0x224)++;
++		if (FC32(ch, 0x2c0) == 0)
++			T23_HS("ch0 frame done ts=%u.%06u queued=%u done_list=%u", FC32(vb, 0x14),
++			       FC32(vb, 0x18), FC32(ch, 0x218), FC32(ch, 0x224));
+ 		private_wake_up((wait_queue_head_t *)FCP(ch, 0x228));
+ 		private_complete((struct completion *)FCP(ch, 0x2d4));
+ 	}
+@@ -42679,9 +42690,15 @@
+ 	uintptr_t vb;
+ 	uint32_t n;
+ 	int32_t index;
++	int hs_user = !FC_BAD(chan) && current->mm && FC32(chan, 0x2c0) == 0;
+ 
+-	if (t23_fs_ignore(4, chan, frame_channel_nrvbs))	/* ZRT frame_channel_vb2_qbuf */
++	if (hs_user)
++		t23_hs_armed = 1;
++	if (t23_fs_ignore(4, chan, frame_channel_nrvbs)) {	/* ZRT frame_channel_vb2_qbuf */
++		if (hs_user)
++			T23_HS("ch0 qbuf IGNORED (prime owns ch0)");
+ 		return 0;
++	}
+ 	if (FC32(chan, 0x2c0) == 0 && t23_ivdc_direct_mode != 0) {
+ 		g_banks++;
+ 		if (*(int32_t *)g_banks_sum < g_banks)
+@@ -42746,6 +42763,9 @@
+ 	private_spin_unlock_irqrestore(FCP(chan, 0x2c4), flags);
+ 	if (FC32(chan, 0x230) & 1)
+ 		__enqueue_in_driver(vb);
++	if (hs_user)
++		T23_HS("ch0 qbuf idx=%u addr=0x%08x streaming=%u queued=%u", b[0], b[0xd],
++		       FC32(chan, 0x230) & 1, FC32(chan, 0x218));
+ 	FC8(vb, 0x4c) = 0x1e;
+ 	__fill_v4l2_buffer((void *)vb, b);
+ 	private_mutex_unlock(FCP(chan, 0x28));
+@@ -42763,6 +42783,7 @@
+ 	long err = 0;
+ 	uint32_t streaming;
+ 	int found;
++	int hs_user = !FC_BAD(chan) && current->mm && FC32(chan, 0x2c0) == 0;
+ 
+ 	if (FC_BAD(arg)) {
+ 		isp_printf(2, "The parameter from user is invalid!\n");
+@@ -42777,6 +42798,8 @@
+ 		return -EINVAL;
+ 	}
+ 	t23_fs_dqbuf_enter(chan);
++	if (hs_user)
++		T23_HS("ch0 dqbuf enter done_list=%u queued=%u", FC32(chan, 0x224), FC32(chan, 0x218));
+ 	dflags = 0;
+ 	streaming = FC32(chan, 0x230);
+ 	for (;;) {
+@@ -42830,6 +42853,8 @@
+ 		FC32(chan, 0x218)++;
+ 	}
+ 	private_spin_unlock_irqrestore(FCP(chan, 0x2c4), qflags);
++	if (hs_user)
++		T23_HS("ch0 dqbuf ret idx=%u ts=%u.%06u", b[0], b[5], b[6]);
+ 	if (private_copy_to_user((void __user *)arg, b, 0x44) == 0)
+ 		return 0;
+ 	isp_printf(2, "Failed to copy to user\n");
+@@ -42842,9 +42867,15 @@
+ 	uint32_t type;
+ 	uint32_t *node;
+ 	long ret;
++	int hs_user = !FC_BAD(chan) && current->mm && FC32(chan, 0x2c0) == 0;
+ 
+-	if (t23_fs_ignore(5, chan, 1))		/* ZRT frame_channel_vb2_streamon */
++	if (hs_user)
++		t23_hs_armed = 1;
++	if (t23_fs_ignore(5, chan, 1)) {	/* ZRT frame_channel_vb2_streamon */
++		if (hs_user)
++			T23_HS("ch0 streamon IGNORED (prime owns ch0)");
+ 		return 0;
++	}
+ 	if (FC32(chan, 0x2d0) != 3) {
+ 		isp_printf(2, "The state of frame channel%d is invalid(%d)!\n", FC32(chan, 0x2c0), FC32(chan, 0x2d0));
+ 		return -1;
+@@ -42874,6 +42905,8 @@
+ 	ret = tx_isp_send_event_to_remote((void *)FC32(chan, 0x2bc), 0x3000003, NULL);
+ 	if (ret == 0 || ret == -ENOIOCTLCMD) {
+ 		FC32(chan, 0x2d0) = 4;
++		if (hs_user)
++			T23_HS("ch0 streamon done");
+ 		isp_printf(0, "Streamon successful\n");
+ 		return 0;
+ 	}
