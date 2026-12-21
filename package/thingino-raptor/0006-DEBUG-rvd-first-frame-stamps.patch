@@ -1,0 +1,49 @@
+--- a/rvd/rvd_frame_loop.c	2026-12-21 13:56:55.522715925 +0800
++++ b/rvd/rvd_frame_loop.c	2026-12-21 13:57:10.935130147 +0800
+@@ -118,6 +118,9 @@
+ 	bool vui_flip_warned = false;
+ 	bool vui_matrix_logged = false;
+ 	bool vui_matrix_warned = false;
++	unsigned int ks_poll = 0, ks_get = 0;
++
++	rvd_ks("stream%d thread enter jpeg=%d", idx, s->is_jpeg ? 1 : 0);
+ 
+ 	while (rss_running(st->running) && atomic_load(&st->stream_active[idx])) {
+ 		/* On demand (JPEG, and video streams with on_demand): start/stop
+@@ -217,6 +220,7 @@
+ 					continue;
+ 				}
+ 				start_errors = 0;
++				rvd_ks("stream%d enc_start ok (demand path)", idx);
+ 				s->enabled = true;
+ 				/* A video consumer arriving mid-GOP would otherwise
+ 				 * wait up to a GOP for its first decodable frame. */
+@@ -247,7 +251,13 @@
+ 
+ 		/* Block until encoder has a frame (up to 1 second timeout).
+ 		 * Each thread blocks independently so channels don't starve. */
++		if (ks_poll < 3)
++			rvd_ks("stream%d poll #%u wait", idx, ks_poll + 1);
+ 		int ret = RSS_HAL_CALL(st->ops, enc_poll, st->hal_ctx, s->chn, 1000);
++		if (ks_poll < 3) {
++			ks_poll++;
++			rvd_ks("stream%d poll #%u ret=%d", idx, ks_poll, ret);
++		}
+ 		if (ret != RSS_OK) {
+ 			/* Timeouts are normal (sensor idle, JPEG on-demand stopped).
+ 			 * Log on repeated failures to catch flaky sensor/encoder. */
+@@ -260,6 +270,14 @@
+ 
+ 		rss_frame_t frame;
+ 		ret = RSS_HAL_CALL(st->ops, enc_get_frame, st->hal_ctx, s->chn, &frame);
++		if (ks_get < 3) {
++			ks_get++;
++			rvd_ks("stream%d get #%u ret=%d key=%d nals=%u ts=%lld now=%lld", idx,
++			       ks_get, ret, ret == RSS_OK && frame.is_key ? 1 : 0,
++			       ret == RSS_OK ? frame.nal_count : 0,
++			       ret == RSS_OK ? (long long)frame.timestamp : 0LL,
++			       (long long)rss_timestamp_us());
++		}
+ 		switch (rvd_frame_result(ret, &empty_polls)) {
+ 		case RVD_FRAME_READY:
+ 			break;
