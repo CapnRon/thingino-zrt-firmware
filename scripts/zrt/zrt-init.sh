@@ -19,9 +19,27 @@ ks start
 
 # The SFC driver is a module (SDK form). As a built-in it probed at ~0.1 s,
 # before the clk framework was ready, so cgu_ssi could not be set and every
-# flash read came back bit-shifted. Load it here, before the mtd partitions
-# are needed.
-insmod /lib/modules/jz_sfc.ko 2>/dev/null || true
+# flash read came back bit-shifted.
+# The SPL reads the exposure seed log and passes the newest record
+# (zrt_seed=it:again:tgain:rgain:bgain, or none): then the flash driver can
+# wait until the ISP and the sensor are up.  Without it (older SPL), load the
+# flash driver first and read the seed with zrt-seed.
+read -r CMDLINE < /proc/cmdline
+SEED=
+SPLSEED=
+case "$CMDLINE" in
+*" zrt_seed="*)
+	SPLSEED=${CMDLINE##* zrt_seed=}
+	SPLSEED=${SPLSEED%% *}
+	;;
+esac
+if [ -z "$SPLSEED" ]; then
+	insmod /lib/modules/jz_sfc.ko 2>/dev/null || true
+	SEED=$(/bin/zrt-seed get 2>/dev/null)
+elif [ "$SPLSEED" != none ]; then
+	OLDIFS=$IFS; IFS=:; set -- $SPLSEED; IFS=$OLDIFS
+	SEED="seed_it=$1 seed_again=$2 seed_tgain=$3 seed_rgain=$4 seed_bgain=$5"
+fi
 
 # Early bring-up: the open ISP, the sensor and its IQ are all in the
 # initramfs, so the bind/fast-start does not wait for the system squashfs.
@@ -31,7 +49,6 @@ if [ -e /sys/module/tx_isp_t23 ]; then
 	echo "zrt-init: tx-isp built-in; skipping module insmod"
 else
 	ls -l /lib/modules/tx-isp-t23.ko 2>&1
-	SEED=$(/bin/zrt-seed get 2>/dev/null)
 	insmod /lib/modules/tx-isp-t23.ko fast_start=1 sensor_session_reinit=0 preroll_frames=4 preroll_every=4 preroll_replay=0 preroll_keep_fed=1 $SEED || \
 		echo "zrt-init: tx-isp insmod failed rc=$?"
 fi
@@ -45,12 +62,13 @@ if [ -d /sys/bus/i2c/drivers/os02g10 ]; then
 else
 	# the SPL programmed the sensor (zrt_sensor_us=): the driver adopts it
 	ADOPT=
-	grep -q ' zrt_sensor_us=' /proc/cmdline && ADOPT=zrt_adopt=1
+	case "$CMDLINE" in *" zrt_sensor_us="*) ADOPT=zrt_adopt=1 ;; esac
 	insmod /lib/modules/sensor_os02g10_t23.ko zrt_noreset=1 $ADOPT || \
 		echo "zrt-init: sensor insmod failed rc=$?"
 fi
 
 ks "sensor insmod done"
+[ -n "$SPLSEED" ] && { insmod /lib/modules/jz_sfc.ko 2>/dev/null || true; }
 sysblk=$(awk -F: '/"system"/{print "mtdblock" substr($1,4)}' /proc/mtd)
 datblk=$(awk -F: '/"data"/{print "mtdblock" substr($1,4)}' /proc/mtd)
 datmtd=$(awk -F: '/"data"/{print $1}' /proc/mtd)

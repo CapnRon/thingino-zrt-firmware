@@ -1,0 +1,18 @@
+diff -ruN a/driver/t23/tx_isp_t23_core.c b/driver/t23/tx_isp_t23_core.c
+--- a/driver/t23/tx_isp_t23_core.c	2026-12-22 00:16:59.961449309 +0800
++++ b/driver/t23/tx_isp_t23_core.c	2026-12-22 00:16:59.985379081 +0800
+@@ -16683,7 +16683,13 @@
+     writel(0x3f, wrap + REGTRACE_T23_CSI_WRAP_LANES);
+     writel(1, base + REGTRACE_T23_CSI_RESETN);
+     wmb();
+-    private_msleep(10);
++    /*
++     * ZRT fast start: was 10 ms.  The receiver only has to be out of reset
++     * before the VIC is enabled; the sensor's next frame start (LP-11 ->
++     * HS) resynchronises the lanes.  This wait sits on the path to the
++     * first frame.
++     */
++    private_msleep(2);
+ 
+     regtrace_t23_csi_initialized = true;
+     csi->state = 3;
