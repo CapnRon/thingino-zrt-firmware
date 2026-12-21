@@ -1,0 +1,22 @@
+From: CapnRon <capnron@users.noreply.github.com>
+Subject: t23: the pre-roll hold also covers VBMExpireReadyUpTo
+
+IMP_Encoder_StartRecvPic and the P2 push worker give ready frames back through
+VBMExpireReadyUpTo, which releases with the internal vbm_release_frame and had
+no hold check: the keep-fed handoff frame (and the replayed frames) went back to
+the driver within a millisecond. Skip it while the hold is on.
+
+---
+--- a/src/kernel_interface.c	2026-12-21 15:45:32.712131208 +0800
++++ b/src/kernel_interface.c	2026-12-21 15:45:32.724024159 +0800
+@@ -2364,6 +2364,10 @@
+ 
+     if (chn < 0 || chn >= MAX_VBM_POOLS)
+         return 0;
++    /* ZRT: the replay / keep-fed hold keeps the frames dequeued before the encoder's first pull.
++     * StartRecvPic and the push worker gave them back here (internal release, no hold check). */
++    if (vbm_replay_hold_active(chn))
++        return 0;
+     pthread_mutex_lock(&vbm_pool_lock[chn]);
+     pool = vbm_instance[chn];
+     /* as vbm_recycle_ready: back by QBUF on the pool fd or the release

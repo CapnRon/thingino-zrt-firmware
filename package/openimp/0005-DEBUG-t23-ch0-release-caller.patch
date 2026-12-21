@@ -1,0 +1,19 @@
+From: CapnRon <capnron@users.noreply.github.com>
+Subject: DEBUG t23: mark every ch0 VBMReleaseFrame with its caller
+
+Bench-only, needs 0003 (vbm_mark). The caller is printed as an offset from
+VBMReleaseFrame; resolve it with nm/addr2line on the unstripped libimp.
+
+---
+--- a/src/kernel_interface.c	2026-12-21 15:12:27.773158960 +0800
++++ b/src/kernel_interface.c	2026-12-21 15:12:27.786809106 +0800
+@@ -3215,6 +3215,9 @@
+     if (chn < 0 || chn >= MAX_VBM_POOLS) {
+         return -1;
+     }
++    /* DEBUG (patch 0005): who hands ch0 frames back; caller offset from VBMReleaseFrame (resolve with nm) */
++    vbm_mark(chn, "release frame=%p caller=VBMReleaseFrame%+ld", frame,
++             (long)((char *)__builtin_return_address(0) - (char *)VBMReleaseFrame));
+     pthread_mutex_lock(&vbm_pool_lock[chn]);
+     ret = vbm_release_frame(chn, frame);
+     pthread_mutex_unlock(&vbm_pool_lock[chn]);

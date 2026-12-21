@@ -1,0 +1,24 @@
+From: CapnRon <capnron@users.noreply.github.com>
+Subject: t23: hold the keep-fed handoff frame until the encoder pulls
+
+With open-tx-isp preroll_keep_fed=1 the first ch0 DQBUF returns a fresh frame
+(~40 ms older than the next) that the idle recycle handed straight back. Arm
+the pre-roll replay hold for it too.
+
+---
+--- a/src/kernel_interface.c	2026-12-21 14:42:57.983280347 +0800
++++ b/src/kernel_interface.c	2026-12-21 14:42:57.994244204 +0800
+@@ -2042,8 +2042,11 @@
+ {
+     if (chn != 0 || vbm_replay_hold_state != 0)
+         return;
+-    if (vbm_replay_sysfs_int("/sys/module/tx_isp_t23/parameters/preroll_replay") == 1 &&
+-        vbm_replay_sysfs_int("/sys/module/tx_isp_t23/parameters/preroll_t0_us") != 0) {
++    /* keep-fed (open-tx-isp 0015): the first ch0 DQBUF returns a fresh frame the kernel kept for the
++     * streamer; hold it for the encoder's first pull like a replayed one (the ISP keeps the other buffer) */
++    if ((vbm_replay_sysfs_int("/sys/module/tx_isp_t23/parameters/preroll_replay") == 1 &&
++         vbm_replay_sysfs_int("/sys/module/tx_isp_t23/parameters/preroll_t0_us") != 0) ||
++        vbm_replay_sysfs_int("/sys/module/tx_isp_t23/parameters/preroll_keep_fed") == 1) {
+         vbm_replay_hold_state = 1;
+         __atomic_store_n(&vbm_replay_hold_since[0], vbm_now_ms() | 1u, __ATOMIC_RELAXED);
+     } else {

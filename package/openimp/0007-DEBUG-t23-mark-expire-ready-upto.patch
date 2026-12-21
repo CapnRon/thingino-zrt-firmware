@@ -1,0 +1,29 @@
+From: CapnRon <capnron@users.noreply.github.com>
+Subject: DEBUG t23: mark VBMExpireReadyUpTo
+
+Bench-only, needs 0003 (vbm_mark) and 0006.
+
+---
+--- a/src/kernel_interface.c	2026-12-21 15:45:32.730340136 +0800
++++ b/src/kernel_interface.c	2026-12-21 15:45:32.724432398 +0800
+@@ -2366,8 +2366,10 @@
+         return 0;
+     /* ZRT: the replay / keep-fed hold keeps the frames dequeued before the encoder's first pull.
+      * StartRecvPic and the push worker gave them back here (internal release, no hold check). */
+-    if (vbm_replay_hold_active(chn))
++    if (vbm_replay_hold_active(chn)) {
++        vbm_mark(chn, "expire-upto tag=%u skipped (hold)", tag);   /* DEBUG (patch 0007) */
+         return 0;
++    }
+     pthread_mutex_lock(&vbm_pool_lock[chn]);
+     pool = vbm_instance[chn];
+     /* as vbm_recycle_ready: back by QBUF on the pool fd or the release
+@@ -2399,6 +2401,8 @@
+     }
+     pthread_mutex_unlock(&vbm_pool_lock[chn]);
+     if (n)
++        vbm_mark(chn, "expire-upto tag=%u gave back %d", tag, n);   /* DEBUG (patch 0007) */
++    if (n)
+         ki_trace("libimp/VBM: ready-expired ch=%d frames=%d upto=%u\n",
+                  chn, n, tag);
+     return n;
