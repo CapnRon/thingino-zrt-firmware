@@ -1,0 +1,33 @@
+diff -ruN a/driver/t23/tx_isp_t23_fast_start.inc b/driver/t23/tx_isp_t23_fast_start.inc
+--- a/driver/t23/tx_isp_t23_fast_start.inc	2026-12-21 07:41:12.029991513 +0800
++++ b/driver/t23/tx_isp_t23_fast_start.inc	2026-12-21 07:41:12.042400423 +0800
+@@ -623,8 +623,10 @@
+ 	}
+ }
+ 
++/* ZRT DEBUG: one kmsg stamp per prime step (printk carries the timestamp; not on the console under quiet) */
+ #define T23_FS_STEP(what, expr) do { ret = (expr); if (ret < 0) { \
+-	printk(KERN_ERR "t23: fast_start: %s failed (%ld)\n", what, ret); goto out; } } while (0)
++	printk(KERN_ERR "t23: fast_start: %s failed (%ld)\n", what, ret); goto out; } \
++	printk(KERN_NOTICE "t23-ks: %s done\n", what); } while (0)
+ 
+ /* the vendor start sequence (tx-isp-fast.c, Zeratul_Platform 1) through our handlers */
+ static int t23_fs_thread(void *unused)
+@@ -647,6 +649,7 @@
+ 		}
+ 		msleep(5);
+ 	}
++	printk(KERN_NOTICE "t23-ks: sensor subdev ready\n");
+ 	t23_fs_cmdline();
+ 	if (!frame_channel_width || !frame_channel_height) {
+ 		frame_channel_width = w;
+@@ -679,7 +682,9 @@
+ 	old_fs = get_fs();
+ 	set_fs(KERNEL_DS);		/* K_MODE */
+ 	t23_fs_kmode = 1;
++	printk(KERN_NOTICE "t23-ks: isp open start\n");
+ 	regtrace_tx_isp_open(NULL, &t23_fs_kf_isp);	/* modules activated like the vendor loop */
++	printk(KERN_NOTICE "t23-ks: isp open done\n");
+ 	t23_fs_isp_open = 1;
+ 	memset(f, 0, 0x50);
+ 	T23_FS_STEP("register sensor", t23_fs_isp_ioctl(REGTRACE_T23_REGISTER_SENSOR, f));

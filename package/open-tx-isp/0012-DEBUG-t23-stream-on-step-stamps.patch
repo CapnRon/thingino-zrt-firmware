@@ -1,0 +1,41 @@
+diff -ruN a/driver/t23/tx_isp_t23_core.c b/driver/t23/tx_isp_t23_core.c
+--- a/driver/t23/tx_isp_t23_core.c	2026-12-21 08:18:30.471280333 +0800
++++ b/driver/t23/tx_isp_t23_core.c	2026-12-21 08:18:47.302435976 +0800
+@@ -23857,7 +23857,12 @@
+ 
+         bool reset;
+ 
++/* DEBUG ZRT: stamp each stream-on step (dmesg time is the end of the step) */
++#define T23_SS_STAMP(what) printk(KERN_WARNING "t23-ss: %s done (%s)\n", what, reason)
++        T23_SS_STAMP("enter");
++
+         regtrace_t23_enable_stream_clks();
++        T23_SS_STAMP("stream clks");
+         /* #800: stock resets the ISP block before tisp_init; that clears
+          * every output kept from the last session and its FIFO.  Only when
+          * it did not run, switch kept outputs off before the core starts
+@@ -23866,17 +23871,24 @@
+         reset = regtrace_t23_isp_block_reset_run(reason);
+         if (!reset)
+             regtrace_t23_msca_release_stale(reason);
++        T23_SS_STAMP("block reset");
+         ret = regtrace_t23_tisp_prestart(reason);
+         if (ret)
+             return ret;
++        T23_SS_STAMP("tisp prestart");
+         /* vendor ivdc_core_ops_init(sd, 1) at the enable (#800) */
+         regtrace_t23_ivdc_reassert(reason, false);
++        T23_SS_STAMP("ivdc");
+         if (!reset)
+             regtrace_t23_msca_release_stale(reason);
+         regtrace_t23_source_input_stream(1, reason);
++        T23_SS_STAMP("source input stream");
+         regtrace_t23_direct_vic_input_stream(1, reason);
++        T23_SS_STAMP("vic input stream");
+         regtrace_t23_tisp_stream_regs(1, -1, reason);
++        T23_SS_STAMP("tisp stream regs");
+         regtrace_t23_stream_irq_gate(1, reason, -1);
++        T23_SS_STAMP("irq gate");
+     } else {
+         regtrace_t23_scratch_settle(reason);
+         /* vendor ivdc_core_ops_init(sd, 0): state 2 at the disable (#800) */
