@@ -10,10 +10,13 @@ define ZRT_PREROLL_BUILD_CMDS
 	$(TARGET_CC) $(TARGET_CFLAGS) -O2 -Wall -DPLATFORM_$(ZRT_PREROLL_PLATFORM) \
 		-o $(@D)/zrt-preroll $(@D)/files/zrt-preroll.c \
 		$(TARGET_LDFLAGS) -limp
+	$(TARGET_CC) $(TARGET_CFLAGS) -O2 -Wall -o $(@D)/mcu-time \
+		$(@D)/files/mcu-time.c $(TARGET_LDFLAGS)
 endef
 
 define ZRT_PREROLL_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0755 $(@D)/zrt-preroll $(TARGET_DIR)/usr/bin/zrt-preroll
+	$(INSTALL) -D -m 0755 $(@D)/mcu-time $(TARGET_DIR)/usr/bin/mcu-time
 endef
 
 $(eval $(generic-package))

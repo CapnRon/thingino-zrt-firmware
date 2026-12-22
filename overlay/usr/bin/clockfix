@@ -26,8 +26,24 @@ case "$EARLY_OLD$EARLY_NEW" in
 esac
 
 log() { printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "$LOG"; }
+# one pass at a time (clock-service and ntpd_callback can both start one)
+i=0
+until mkdir /run/clockfix.lock 2>/dev/null; do
+	i=$((i + 1))
+	[ "$i" -ge 100 ] && exit 0
+	usleep 100000
+done
+trap 'rmdir /run/clockfix.lock 2>/dev/null' EXIT
 log "start old=$OLD new=$NEW delta=$DELTA"
 NOW=$(date +%s)
+# rmr lists every segment it opens this boot (relative to its base); clips from
+# earlier boots are not in it and keep their names
+SEGS=/run/rmr.segments
+[ -f "$SEGS" ] || SEGS=""
+# pre-step names sit at or before OLD; post-step ones at or after OLD+DELTA
+WIN=$((DELTA / 2))
+[ "$WIN" -le 180 ] || WIN=180
+[ "$WIN" -ge 1 ] || WIN=1
 
 for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
 	[ -d "$root" ] || continue
@@ -41,6 +57,9 @@ for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
 		name=${base%.mp4}
 		hh=$(basename "$(dirname "$f")")
 		day=$(basename "$(dirname "$(dirname "$f")")")
+		if [ -n "$SEGS" ]; then
+			grep -qxF "$day/$hh/$base" "$SEGS" || continue
+		fi
 		case "$day" in
 			[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
 			*) continue ;;
@@ -72,17 +91,15 @@ for root in /dev/shm/raptor /mnt/mmcblk0p1/raptor; do
 		else
 			# already placed earlier in this pass/boot?
 			grep -qxF "$f" /run/clockfix.placed 2>/dev/null && continue
-			# real date: pre-step names sit around OLD; allow a small
-			# FS-lag window after OLD too (corrected clips are named far
-			# later at OLD+DELTA, so they stay out of this window)
-			[ "$tname" -le $((OLD + 180)) ] && [ $((OLD - tname)) -le 300 ] || continue
+			# real date: pre-step names sit at or before OLD; clips opened
+			# after the step are named from OLD+DELTA on, so the window
+			# after OLD stays below DELTA/2
+			[ "$tname" -lt $((OLD + WIN)) ] && [ $((OLD - tname)) -le 300 ] || continue
 			t=$tname
 		fi
-		if [ "$early" -eq 1 ]; then
-			t2=$t
-		else
-			t2=$((t + DELTA))
-		fi
+		# early clips were placed against the last-known step; a later
+		# step (clock-service or NTP, OLD/NEW) still applies on top
+		t2=$((t + DELTA))
 		d2=$(date -u -d "@$t2" +%Y-%m-%d) || continue
 		h2=$(date -u -d "@$t2" +%H) || continue
 		m2=$(date -u -d "@$t2" +%M) || continue

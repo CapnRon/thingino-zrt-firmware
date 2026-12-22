@@ -14,6 +14,32 @@ env |
 
 [ "$action" = "step" ] || [ "$action" = "stratum" ] && touch /run/sync_success
 
+# Persist the clock only once ntpd has really set it: a step, or a later
+# 'periodic' event reporting a sub-second offset. 'stratum' can arrive before
+# the step with the stale boot clock still in place, and saving that value
+# made every boot restart from the same old time.
+save_last() {
+	mkdir -p /overlay/etc/clock 2>/dev/null
+	date +%s > /overlay/etc/clock/last.tmp 2>/dev/null &&
+		mv -f /overlay/etc/clock/last.tmp /overlay/etc/clock/last 2>/dev/null
+	touch /run/ntp.saved
+}
+# The MCU keeps time across battery-backed PIR sleep but only learns it from
+# the SoC (RTOS cmd 7, as the stock firmware does after its network sync):
+# push every NTP-confirmed time so the next wake can read it (mcu-time).
+push_mcu() { [ -x /usr/bin/mcu-time ] && /usr/bin/mcu-time -p >/dev/null 2>&1; }
+case "$action" in
+	step) touch /run/ntp.stepped; save_last; push_mcu ;;
+	periodic)
+		a=${offset#-}; a=${a%%.*}
+		case "$a" in ''|*[!0-9]*) a=99 ;; esac
+		if [ "$a" -lt 1 ]; then
+			[ -e /run/ntp.saved ] || { touch /run/ntp.small; save_last; }
+			push_mcu
+		fi
+		;;
+esac
+
 # A step can arrive from the long-running daemon after the boot-time
 # clock-service already stamped clips with a bad value.  Repair them:
 # offset is the correction size; the pre-step clock is now - |offset|.
@@ -26,6 +52,11 @@ if [ "$action" = "step" ]; then
 		printf '%s\n' "$((now - o))" > /run/clock.old
 		printf '%s\n' "$now" > /run/clock.new
 		rm -f /run/clockfix.placed 2>/dev/null
-		[ -x /usr/bin/clockfix ] && /usr/bin/clockfix &
+		if [ -x /usr/bin/clockfix ]; then
+			/usr/bin/clockfix &
+			# second pass: the open segment (skipped while rmr writes it)
+			# is complete at the next minute boundary plus clockfix's 60 s
+			( sleep 130; /usr/bin/clockfix ) &
+		fi
 	fi
 fi

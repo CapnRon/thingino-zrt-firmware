@@ -154,6 +154,12 @@ do_run_once() {
 
 case "$ACTION" in
 	add | "")
+		# ZRT: F00storage mounts the card early and rmr records onto it; the coldplug "add"
+		# (mdev -s, ~8 s) must not kill rmr and remount under it (~1.2 s recording hole).
+		if grep -qs "^$device_node $mount_point " /proc/mounts; then
+			echo -c 240 -e "- $device_node already mounted at $mount_point"
+			exit 0
+		fi
 		do_umount
 		do_mount
 		;;

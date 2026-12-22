@@ -190,6 +190,10 @@ migrate_and_record() {
 	mkdir -p "$MNT/raptor" 2>/dev/null || { log "cannot create $MNT/raptor"; return 1; }
 	: > "$NOREC"	# keep the S31raptor watcher from reviving rmr while the copy runs
 	stop_rmr
+	# restart on the card first: the RAM clips are closed and the card rmr writes new files, so
+	# the ~0.4 s copy+sync below no longer leaves a hole in the recording
+	rm -f "$NOREC"
+	start_rmr_sd
 	if [ -d "$RAMDIR" ] && [ -n "$(ls -A "$RAMDIR" 2>/dev/null)" ]; then
 		if cp -a "$RAMDIR/." "$MNT/raptor/" 2>/dev/null; then
 			sync
@@ -200,8 +204,6 @@ migrate_and_record() {
 			return 1
 		fi
 	fi
-	rm -f "$NOREC"
-	start_rmr_sd
 	setstate sd-ok
 	LASTMSG=""
 	log "storage ok: recording to $MNT"

@@ -12,12 +12,33 @@ log() {
 	mkdir -p /var/log /run
 	printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "$LOG"
 }
+# Clock steps are measured, not inferred from the start time: wall - uptime is
+# constant while nobody steps the clock, so a jump in it is a step, whoever made
+# it (ntpd's one-shot run, the daemon, MCU, last-known).  Only steps away from a
+# real date count: the 1970 -> last-known step belongs to F00aclock and clockfix
+# maps it through /run/clock.early.*.
+STEPS=0
+off_now() { echo $(( $(date +%s) - $(cut -d. -f1 /proc/uptime) )); }
+BASE=$(off_now)
+track() {
+	o=$(off_now)
+	d=$((o - BASE))
+	if [ "$d" -gt 2 ] || [ "$d" -lt -2 ]; then
+		[ "$BASE" -ge 1500000000 ] && STEPS=$((STEPS + d))
+		log "step ${d}s seen"
+	fi
+	BASE=$o
+}
 mcu_time() { /usr/bin/atbm-time 2>/dev/null; }
 mcu_valid() { echo "$1" | grep -q 'mcu=20[2-9][0-9]-'; }
 mcu_set() {
+	track
 	pre=$(date +%s)
 	echo "$pre" > /run/clock.pre
 	/usr/bin/atbm-time -s -o 0 >/dev/null 2>&1
+	r=$?
+	track
+	return $r
 }
 
 mkdir -p /run /var/log
@@ -32,6 +53,7 @@ log "start old=$old"
 
 i=0
 while [ ! -e /dev/atbm_ioctl ] && [ "$i" -lt 80 ]; do
+	track
 	usleep 250000
 	i=$((i + 1))
 done
@@ -46,6 +68,7 @@ else
 	i=0
 	while [ "$i" -lt 12 ]; do
 		sleep 1
+		track
 		t=$(mcu_time)
 		if mcu_valid "$t"; then
 			if mcu_set; then source="mcu-sntp"; fi
@@ -59,10 +82,21 @@ if [ "$source" = "unavailable" ]; then
 	i=0
 	while [ "$i" -lt 75 ]; do
 		if [ -e /run/sync_success ]; then
-			source="ntp"
-			break
+			# 'stratum' can precede the step: wait for ntpd to step the
+			# clock or report a sub-second offset before trusting it
+			j=0
+			while [ ! -e /run/ntp.stepped ] && [ ! -e /run/ntp.small ] && [ "$j" -lt 20 ]; do
+				track
+				usleep 250000
+				j=$((j + 1))
+			done
+			if [ -e /run/ntp.stepped ] || [ -e /run/ntp.small ]; then
+				source="ntp"
+				break
+			fi
 		fi
 		sleep 2
+		track
 		i=$((i + 1))
 	done
 fi
@@ -71,21 +105,31 @@ if [ "$source" = "unavailable" ]; then
 	last=$(cat "$LAST" 2>/dev/null)
 	case "$last" in
 		''|*[!0-9]*) ;;
-		*) date -s "@$last" >/dev/null 2>&1 && source="last-known" ;;
+		*) track; date -s "@$last" >/dev/null 2>&1 && source="last-known"; track ;;
 	esac
 fi
 
+track
 new=$(date +%s)
 sync_up=$(cut -d. -f1 /proc/uptime)
+# what the real-date clock would read now without the steps
+old=$((new - STEPS))
+echo "$old" > "$OLD"
 echo "$new" > "$NEW"
 echo "$new" > /run/clock.sync_utc
 echo "$sync_up" > /run/clock.sync_uptime
 cat /proc/sys/kernel/random/boot_id 2>/dev/null > /run/clock.boot_id || true
 echo "$source" > "$SOURCE"
 date -u > "$READY"
-mkdir -p /overlay/etc/clock
-echo "$new" > "$LAST" 2>/dev/null || true
-log "done source=$source old=$old new=$new sync_up=$sync_up"
+# persist only a clock that came from a real source (never re-save the
+# last-known value or an unsynced boot clock as if it were fresh)
+case "$source" in
+	mcu-*|ntp)
+		mkdir -p /overlay/etc/clock
+		echo "$new" > "$LAST.tmp" 2>/dev/null && mv -f "$LAST.tmp" "$LAST" 2>/dev/null || true
+		;;
+esac
+log "done source=$source old=$old new=$new steps=$STEPS sync_up=$sync_up"
 
 if [ "$new" -gt "$old" ] && [ "$new" -ge 1577836800 ]; then
 	[ -x /usr/bin/clockfix ] && /usr/bin/clockfix &

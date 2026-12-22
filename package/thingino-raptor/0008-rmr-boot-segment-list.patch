@@ -1,0 +1,23 @@
+diff -ruN a/rmr/rmr_storage.c b/rmr/rmr_storage.c
+--- a/rmr/rmr_storage.c	2026-12-22 22:47:26.384373573 +0800
++++ b/rmr/rmr_storage.c	2026-12-22 22:47:26.396114629 +0800
+@@ -220,6 +220,19 @@
+ 			st->made_head = (st->made_head + 1) % RMR_MADE_MAX;
+ 		pthread_mutex_unlock(&st->made_lock);
+ 	}
++	/* this boot's segments, relative to the base: clockfix only renames
++	 * listed files, so clips left over from earlier boots keep their names */
++	size_t bl = strlen(st->base_path);
++	if (strncmp(path_out, st->base_path, bl) == 0 && path_out[bl] == '/') {
++		int lf = open("/run/rmr.segments", O_WRONLY | O_CREAT | O_APPEND, 0644);
++		if (lf >= 0) {
++			char line[300];
++			int ln = snprintf(line, sizeof(line), "%s\n", path_out + bl + 1);
++			if (ln > 0 && (size_t)ln < sizeof(line) && write(lf, line, (size_t)ln) < 0)
++				RSS_WARN("segment list: %m");
++			close(lf);
++		}
++	}
+ 	return fd;
+ }
+ 

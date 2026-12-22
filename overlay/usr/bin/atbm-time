@@ -19,6 +19,16 @@ while [ $# -gt 0 ]; do
 	shift
 done
 
+# Preferred path: RTOS command 8 over /dev/atbm_ioctl (mcu-time), which
+# returns the MCU's UTC epoch. The AT path below cannot read replies
+# (atbm-at only sends) and is kept only as a fallback.
+if [ -x /usr/bin/mcu-time ]; then
+	if [ "$SET" = 1 ]; then
+		/usr/bin/mcu-time -s -o "$OFFSET" >/dev/null && exit 0
+	else
+		out=$(/usr/bin/mcu-time) && { printf '%s\n' "${out% epoch=*}"; exit 0; }
+	fi
+fi
 ATBM_AT=/usr/bin/atbm-at
 [ -x "$ATBM_AT" ] || exit 1
 
@@ -29,7 +39,9 @@ EPOCH=$(printf '%s\n' "$REPLY" | sed -n 's/.*time:\([0-9][0-9]*\).*/\1/p' | head
 # sanity: not before 2020-01-01, not in the future by more than a day
 [ "$EPOCH" -ge 1577836800 ] 2>/dev/null || exit 1
 NOW=$(date -u +%s 2>/dev/null) || NOW=0
-[ "$NOW" -gt 0 ] && [ "$EPOCH" -gt $((NOW + 86400)) ] && exit 1
+# (only when the SoC clock is itself plausible: at 1970 every valid epoch
+# would look like the future)
+[ "$NOW" -ge 1577836800 ] && [ "$EPOCH" -gt $((NOW + 86400)) ] && exit 1
 
 case "$OFFSET" in
 	''|*[!0-9-]*) OFFSET=0 ;;

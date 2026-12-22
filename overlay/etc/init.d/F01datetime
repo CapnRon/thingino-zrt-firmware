@@ -10,7 +10,24 @@ start() {
 		exit 1
 	fi
 
-	if date -u -s "@$(awk -F'=' '/^BUILD_TIMESTAMP/{print $2}' "$OS_RELEASE_FILE")" >/dev/null; then
+	build=$(awk -F'=' '/^BUILD_TIMESTAMP/{print $2}' "$OS_RELEASE_FILE")
+	case "$build" in ''|*[!0-9]*) echo -c 160 -e "No build timestamp" >&2; exit 1 ;; esac
+	pre=$(date +%s)
+	# Only move the clock forward: F00aclock may already have set a newer
+	# last-known time, and stepping back to the build time made every boot
+	# restart from the image's build date.
+	if [ "$pre" -ge "$build" ]; then
+		echo -c 240 -e "- $(date) (kept, newer than build)"
+		return 0
+	fi
+	if date -u -s "@$build" >/dev/null; then
+		# keep clockfix's early mapping of the 1970 segment names valid
+		eo=$(cat /run/clock.early.old 2>/dev/null)
+		en=$(cat /run/clock.early.new 2>/dev/null)
+		case "$eo$en" in
+			''|*[!0-9]*) echo "$pre" > /run/clock.early.old; echo "$build" > /run/clock.early.new ;;
+			*) echo "$((en + build - pre))" > /run/clock.early.new ;;
+		esac
 		echo -c 240 -e "- $(date) (fail-safe)"
 	else
 		echo -c 160 -e "Failed to set time" >&2

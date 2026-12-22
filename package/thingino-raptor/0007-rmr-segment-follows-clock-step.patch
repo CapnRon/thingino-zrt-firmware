@@ -1,0 +1,65 @@
+diff -ruN a/rmr/rmr.h b/rmr/rmr.h
+--- a/rmr/rmr.h	2026-12-22 06:56:27.521944376 +0800
++++ b/rmr/rmr.h	2026-12-22 06:56:27.553238769 +0800
+@@ -80,6 +80,7 @@
+ 	char segment_path[256];
+ 	int64_t segment_start_rt_us;	/* wall clock at open (boundary math) */
+ 	int64_t segment_boundary_rt_us; /* next wall-clock split point */
++	int64_t segment_start_mono_us;	/* monotonic clock at open (step detection) */
+ 	bool segment_idr_requested;	/* one sharpening IDR per boundary */
+ 	uint32_t segment_stamp;		/* name stamp generation last used */
+ 	rmr_sign_stream_t sign_seg;
+diff -ruN a/rmr/rmr_main.c b/rmr/rmr_main.c
+--- a/rmr/rmr_main.c	2026-12-22 06:56:27.521893681 +0800
++++ b/rmr/rmr_main.c	2026-12-22 06:56:27.553852734 +0800
+@@ -262,6 +262,7 @@
+ 	t->segment_start_rt_us = now_rt;
+ 	t->segment_boundary_rt_us = rmr_storage_next_boundary(now_rt, seg_len);
+ 	t->segment_idr_requested = false;
++	t->segment_start_mono_us = rss_timestamp_us();
+ 
+ 	RSS_INFO("recording segment: %s", t->segment_path);
+ 	return 0;
+@@ -269,6 +270,25 @@
+ 
+ static void close_segment_inner(rmr_track_t *t);
+ 
++/* A wall-clock step (1970 -> last-known clock -> NTP on a cold wake) must not
++ * split the open segment: the wake clip would be cut into second-long pieces
++ * named in different clock domains. Move the segment's start by the step,
++ * measured against the monotonic clock, and re-derive the split point in the
++ * new domain; clockfix renames the file once it is complete. */
++static void segment_follow_clock(rmr_track_t *t, int64_t now_rt)
++{
++	int64_t shift = (now_rt - t->segment_start_rt_us) -
++			(rss_timestamp_us() - t->segment_start_mono_us);
++	if (shift < 2000000 && shift > -2000000)
++		return;
++	t->segment_start_rt_us += shift;
++	t->segment_boundary_rt_us = rmr_storage_next_boundary(
++		t->segment_start_rt_us, rmr_storage_segment_len_sec(t->st->storage));
++	t->segment_idr_requested = false;
++	RSS_INFO("wall clock stepped %+lld s, segment %s kept", (long long)(shift / 1000000),
++		 t->segment_path);
++}
++
+ static void close_segment(rmr_track_t *t)
+ {
+ 	int64_t t0 = rss_timestamp_us();
+@@ -1156,6 +1176,8 @@
+ 		close_clip(t);
+ 	if (t->ring && !t->idle)
+ 		return;
++	if (t->mux)
++		segment_follow_clock(t, rss_wallclock_us());
+ 	if (t->mux && rss_wallclock_us() >= t->segment_boundary_rt_us) {
+ 		close_segment(t);
+ 		rmr_storage_request_cleanup(st->storage);
+@@ -1302,6 +1324,7 @@
+ 		 * the first eligible key a full GOP past :00 (constant +2s
+ 		 * segments on 20fps HEVC). */
+ 		int64_t now_rt = rss_wallclock_us();
++		segment_follow_clock(t, now_rt);
+ 		if (!t->segment_idr_requested && !meta->is_key &&
+ 		    now_rt >= t->segment_boundary_rt_us) {
+ 			rss_ring_request_idr(t->ring);
