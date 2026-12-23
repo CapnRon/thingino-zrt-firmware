@@ -25,6 +25,8 @@
   let selected = null;
   let advanceState = "idle";
   let objectUrl = "";
+  let fetchAbort = null;
+  let streamDone = false;
   let loadToken = 0;
   let scrubbing = false;
   let scrubTarget = 0;
@@ -245,26 +247,35 @@
     const label = `${fmtTime(s.start)} · ${fmtOffset(offset)}`;
     playerLabel.textContent = `Loading ${s.path.split("/").slice(-2).join("/")}…`;
     render();
+    // Stop the previous clip's download: on this Wi-Fi link (often under
+    // 300 KB/s) two transfers at once starve both.
+    if (fetchAbort) fetchAbort.abort();
+    fetchAbort = new AbortController();
+    streamDone = false;
+    player.muted = true;
+    player.autoplay = true;
     try {
-      // Brave's Range handling on this CGI stalled playback; the validated
-      // browser fix (2026-12-02 session) is one whole-file fetch + Blob URL.
-      const blob = await loadBlob(s.path);
+      if (canStream()) {
+        // Progressive playback: rmr writes fragmented MP4 with the moov first,
+        // so one plain request (no Range, which stalled in Brave) can feed a
+        // MediaSource and play from the first fragment.
+        try {
+          await streamSegment(s, token, fetchAbort.signal, offsetSec, autoplay, label);
+          return;
+        } catch (error) {
+          if ((error && error.name === "AbortError") || token !== loadToken) throw error;
+          // Codec/MSE trouble: retry once the whole-file way.
+          fetchAbort = new AbortController();
+        }
+      }
+      // Fallback: one whole-file fetch + Blob URL (2026-12-02 Brave fix).
+      const blob = await loadBlob(s.path, fetchAbort.signal);
       if (token !== loadToken) return;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-      objectUrl = URL.createObjectURL(blob);
-      // Muted autoplay is allowed without user activation; start as soon as
-      // the blob is attached instead of only after the metadata wait.
-      player.muted = true;
-      player.autoplay = true;
-      player.src = objectUrl;
+      setObjectUrl(URL.createObjectURL(blob));
+      streamDone = true;
       if (autoplay) player.play().catch(() => {});
       playerLabel.textContent = label + " · " + (blob.size / 1048576).toFixed(1) + " MB";
-      await new Promise((resolve) => {
-        if (player.readyState >= 1) return resolve();
-        const done = () => { player.removeEventListener("loadedmetadata", done); resolve(); };
-        player.addEventListener("loadedmetadata", done);
-        setTimeout(done, 3000);
-      });
+      await waitMetadata();
       if (token !== loadToken) return;
       const duration = Number.isFinite(player.duration) ? player.duration : offsetSec;
       const seek = Math.max(0, Math.min(offsetSec, duration || offsetSec));
@@ -277,8 +288,8 @@
           playerLabel.textContent = label + " · press play";
         }
       }
-      prefetchNext();
     } catch (error) {
+      if (error && error.name === "AbortError") return;
       if (token === loadToken) {
         playerLabel.textContent = "Unable to load " + s.path.split("/").pop() + ": " + error.message;
       }
@@ -374,15 +385,150 @@
       blobCache.delete(oldest);
     }
   }
-  async function loadBlob(path) {
+  async function loadBlob(path, signal) {
     let blob = cacheGet(path);
     if (!blob) {
-      const response = await fetch(VIDEO + path, { cache: "no-store" });
+      const response = await fetch(VIDEO + path, { cache: "no-store", signal });
       if (!response.ok) throw new Error("HTTP " + response.status);
       blob = await response.blob();
       cachePut(path, blob);
     }
     return blob;
+  }
+  function setObjectUrl(url) {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    objectUrl = url;
+    player.src = url;
+  }
+  function waitMetadata() {
+    return new Promise((resolve) => {
+      if (player.readyState >= 1) return resolve();
+      const done = () => { player.removeEventListener("loadedmetadata", done); resolve(); };
+      player.addEventListener("loadedmetadata", done);
+      setTimeout(done, 3000);
+    });
+  }
+  function canStream() {
+    return !!(window.MediaSource && window.ReadableStream &&
+      MediaSource.isTypeSupported('video/mp4; codecs="avc1.4d401f"'));
+  }
+  // Top-level box end of ftyp+moov (the MSE init segment), or 0 if the moov
+  // is not complete yet.
+  function initEnd(buf) {
+    let pos = 0;
+    while (pos + 8 <= buf.length) {
+      const size = ((buf[pos] << 24) >>> 0) + (buf[pos + 1] << 16) + (buf[pos + 2] << 8) + buf[pos + 3];
+      const type = String.fromCharCode(buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]);
+      if (size < 8) return 0;
+      if (type === "moov") return pos + size <= buf.length ? pos + size : 0;
+      pos += size;
+    }
+    return 0;
+  }
+  function findBox(buf, name, limit) {
+    const a = name.charCodeAt(0), b = name.charCodeAt(1), c = name.charCodeAt(2), d = name.charCodeAt(3);
+    for (let i = 4; i + 4 <= limit; i++) {
+      if (buf[i] === a && buf[i + 1] === b && buf[i + 2] === c && buf[i + 3] === d) return i;
+    }
+    return -1;
+  }
+  function mimeFor(buf, limit) {
+    const codecs = [];
+    const avc = findBox(buf, "avcC", limit);
+    if (avc > 0) {
+      const hex = (v) => v.toString(16).padStart(2, "0");
+      codecs.push("avc1." + hex(buf[avc + 5]) + hex(buf[avc + 6]) + hex(buf[avc + 7]));
+    } else if (findBox(buf, "hvcC", limit) > 0) {
+      codecs.push("hvc1.1.6.L93.B0");
+    } else {
+      return "";
+    }
+    if (findBox(buf, "mp4a", limit) > 0) codecs.push("mp4a.40.2");
+    else if (findBox(buf, "Opus", limit) > 0) codecs.push("opus");
+    return 'video/mp4; codecs="' + codecs.join(",") + '"';
+  }
+  async function streamSegment(s, token, signal, offsetSec, autoplay, label) {
+    const response = await fetch(VIDEO + s.path, { cache: "no-store", signal });
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const total = Number(response.headers.get("Content-Length")) || s.size || 0;
+    const reader = response.body.getReader();
+    const ms = new MediaSource();
+    const opened = new Promise((resolve) => ms.addEventListener("sourceopen", resolve, { once: true }));
+    setObjectUrl(URL.createObjectURL(ms));
+    await opened;
+    if (token !== loadToken) { reader.cancel().catch(() => {}); return; }
+
+    let head = new Uint8Array(0);
+    let sb = null;
+    let pending = [];
+    let received = 0;
+    let seekDone = !(offsetSec > 0);
+    let started = false;
+    const flush = () => new Promise((resolve, reject) => {
+      if (!pending.length) return resolve();
+      let n = 0;
+      for (const p of pending) n += p.length;
+      const chunk = new Uint8Array(n);
+      let o = 0;
+      for (const p of pending) { chunk.set(p, o); o += p.length; }
+      pending = [];
+      const done = () => { sb.removeEventListener("error", fail); resolve(); };
+      const fail = () => { sb.removeEventListener("updateend", done); reject(new Error("decode error")); };
+      sb.addEventListener("updateend", done, { once: true });
+      sb.addEventListener("error", fail, { once: true });
+      sb.appendBuffer(chunk);
+    });
+    const afterAppend = () => {
+      if (!seekDone && player.buffered.length && player.buffered.end(player.buffered.length - 1) > offsetSec) {
+        player.currentTime = offsetSec;
+        seekDone = true;
+      }
+      if (!started && seekDone && player.buffered.length) {
+        started = true;
+        if (autoplay) player.play().catch(() => { playerLabel.textContent = label + " · press play"; });
+      }
+    };
+    while (true) {
+      const { done, value } = await reader.read();
+      if (token !== loadToken) { reader.cancel().catch(() => {}); return; }
+      if (done) break;
+      received += value.length;
+      if (!sb) {
+        const merged = new Uint8Array(head.length + value.length);
+        merged.set(head);
+        merged.set(value, head.length);
+        head = merged;
+        const end = initEnd(head);
+        if (!end) {
+          if (head.length > 1048576) throw new Error("no moov");
+          continue;
+        }
+        const mime = mimeFor(head, end);
+        if (!mime || !MediaSource.isTypeSupported(mime)) throw new Error("unsupported " + (mime || "codec"));
+        sb = ms.addSourceBuffer(mime);
+        pending.push(head);
+        head = null;
+      } else {
+        pending.push(value);
+      }
+      if (!sb.updating) {
+        await flush();
+        if (token !== loadToken) { reader.cancel().catch(() => {}); return; }
+        afterAppend();
+      }
+      const pct = total ? Math.min(100, Math.round((received / total) * 100)) : 0;
+      playerLabel.textContent = label + " · " + (received / 1048576).toFixed(1) + " MB" + (total ? " (" + pct + "%)" : "");
+    }
+    if (!sb) throw new Error("empty clip");
+    await flush();
+    if (token !== loadToken) return;
+    afterAppend();
+    streamDone = true;
+    if (ms.readyState === "open") {
+      try { ms.endOfStream(); } catch (_) {}
+    }
+    updatePlayhead();
+    playerLabel.textContent = label + " · " + (received / 1048576).toFixed(1) + " MB";
   }
   function segmentNextOf(s) {
     if (!segments.length) return null;
@@ -390,16 +536,6 @@
     let index = ordered.findIndex((x) => x.path === s.path);
     if (index < 0) index = ordered.findIndex((x) => x.start === s.start);
     return ordered[index + 1] || null;
-  }
-  function prefetchNext() {
-    try {
-      const next = segmentNextOf(selected);
-      if (!next || blobCache.has(next.path)) return;
-      fetch(VIDEO + next.path, { cache: "no-store" })
-        .then((r) => (r.ok ? r.blob() : null))
-        .then((b) => { if (b) cachePut(next.path, b); })
-        .catch(() => {});
-    } catch (_) {}
   }
   function requestAdvance() {
     if (advanceState !== "armed") return;
@@ -411,7 +547,9 @@
   player.addEventListener("playing", () => { if (selected) advanceState = "armed"; });
   player.addEventListener("ended", requestAdvance);
   player.addEventListener("timeupdate", () => {
-    if (!selected || advanceState !== "armed") return;
+    // While a clip is still streaming, duration grows with the data, so a
+    // playhead that catches up with the download is not the clip's end.
+    if (!selected || advanceState !== "armed" || !streamDone) return;
     const d = player.duration;
     if (Number.isFinite(d) && d > 0 && d - player.currentTime <= 0.4) requestAdvance();
   });
@@ -475,7 +613,7 @@
       render();
       // On the live-preview page the playback window mirrors the earlier
       // camera-preview behaviour: show the latest completed segment at once.
-      if ((document.body.id === "page-preview" || document.body.id === "page-recordings") && !selected && segments.length) {
+      if (document.body.id === "page-recordings" && !selected && segments.length) {
         const pick = segments.length > 1 ? segments[segments.length - 2] : segments[0];
         player.muted = true;
         playSegment(pick, 0, true).catch(() => {});
@@ -537,5 +675,5 @@
 
   makeTzOptions();
   load();
-  if (document.body.id === "page-preview" || document.body.id === "page-recordings") playLatestFast();
+  if (document.body.id === "page-recordings") playLatestFast();
 })();

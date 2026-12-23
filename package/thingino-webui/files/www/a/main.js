@@ -384,12 +384,16 @@ async function refreshThemeFromServer() {
 
 // A browser keeps its own theme until its user changes it. The camera's
 // default is asked for once, by a browser that has none stored.
+// The footer toggle only ever stores light or dark, so a cached "auto" is not
+// this browser's own choice: it was copied from the camera, possibly from an
+// older config, and must follow the camera's current setting.
 (function initThemeBridge() {
   const cachedTheme = safeStorageGet(ThemeState.activeKey);
-  if (cachedTheme) {
+  if (cachedTheme === "light" || cachedTheme === "dark") {
     applyThemeAttribute(cachedTheme);
     return;
   }
+  if (cachedTheme) applyThemeAttribute(cachedTheme);
   refreshThemeFromServer();
 })();
 
