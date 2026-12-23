@@ -2,6 +2,15 @@
 IFACE=wlan0
 LEASE_FILE=/etc/atbm_lease
 STATUS=/usr/bin/atbm-status
+MONPID=/run/atbm-lease-monitor.pid
+
+case "$1" in
+	stop)
+		[ -f "$MONPID" ] && kill "$(cat "$MONPID")" 2>/dev/null
+		rm -f "$MONPID"
+		exit 0
+		;;
+esac
 
 apply_lease() {
 	echo "ATBM: client mode lease $1 gw $2"
@@ -40,6 +49,85 @@ read_status() {
 	return 0
 }
 
+# ZRT: the ATBM6461 firmware owns association and DHCP (its own lwIP stack on the
+# same MAC/IP).  The ifupdown udhcpc on wlan0 can never get a lease; it only
+# broadcasts discovers forever and floods the 64 KB syslog ring.  Stop it once
+# the firmware lease is applied, then watch the link and leave evidence on the
+# card when it drops (see wifi-events.log).
+WLOG_SD=/mnt/mmcblk0p1/wifi-events.log
+WLOG_RAM=/var/log/wifi-events.log
+
+wlog() {
+	f=$WLOG_RAM
+	grep -qs " /mnt/mmcblk0p1 " /proc/mounts && f=$WLOG_SD
+	[ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -gt 262144 ] && mv -f "$f" "$f.old"
+	printf '%s up=%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$(cut -d' ' -f1 /proc/uptime)" "$*" >> "$f"
+	logger -t atbm-lease "$*" 2>/dev/null
+}
+
+wdump() {
+	{
+		echo "--- status"
+		"$STATUS" 2>&1 | grep -viE 'ssid|psk|pass|key'
+		echo "--- addr/route/neigh"
+		ip -4 addr show dev $IFACE
+		ip route
+		ip neigh show dev $IFACE
+		echo "--- dmesg"
+		dmesg | tail -25
+	} 2>&1 | while IFS= read -r l; do wlog "  $l"; done
+}
+
+stop_udhcpc() {
+	pf=/var/run/udhcpc.$IFACE.pid
+	[ -f "$pf" ] || return 0
+	# SIGKILL: on SIGTERM udhcpc runs its deconfig hook, which flushes the
+	# firmware lease we just applied (wlan0 had no address until the monitor)
+	kill -9 "$(cat "$pf")" 2>/dev/null && wlog "stopped udhcpc on $IFACE (firmware owns DHCP)"
+	rm -f "$pf"
+}
+
+monitor() {
+	bad=0
+	while true; do
+		sleep 30
+		if read_status && [ "$ST_MODE" = "STA" ] && [ "$ST_CONN" = "1" ] && valid_ip "$ST_IP"; then
+			g="$ST_GW"
+			valid_ip "$g" || g=$(echo "$ST_IP" | sed 's/\.[0-9]*$/.1/')
+			cur=$(ip -4 -o addr show dev $IFACE 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)
+			if [ "$cur" != "$ST_IP" ] || ! ip route | grep -q "^default via $g "; then
+				wlog "firmware lease $ST_IP gw $g differs from Linux (${cur:-none}), re-applying"
+				save_lease "$ST_IP" "$g"
+				apply_lease "$ST_IP" "$g" >/dev/null
+				GW=$g
+			fi
+		elif [ "$bad" -eq 0 ]; then
+			wlog "firmware status: mode=$ST_MODE conn=$ST_CONN ip=$ST_IP"
+		fi
+		if ping -c 3 -W 3 "$GW" >/dev/null 2>&1; then
+			[ "$bad" -ge 2 ] && wlog "gateway $GW reachable again after ~$((bad * 30)) s"
+			bad=0
+		else
+			bad=$((bad + 1))
+			if [ "$bad" -eq 2 ]; then
+				wlog "gateway $GW unreachable for ~60 s"
+				wdump
+			fi
+		fi
+	done
+}
+
+start_monitor() {
+	stop_udhcpc
+	ip -4 addr show dev $IFACE 2>/dev/null | grep -q "inet $1/" || {
+		wlog "address missing after stopping udhcpc, re-applying $1"
+		apply_lease "$1" "$2" >/dev/null
+	}
+	[ -f "$MONPID" ] && kill "$(cat "$MONPID")" 2>/dev/null
+	( monitor ) </dev/null >/dev/null 2>&1 &
+	echo $! > "$MONPID"
+}
+
 i=0
 fails=0
 while [ "$i" -lt 90 ]; do
@@ -51,6 +139,7 @@ while [ "$i" -lt 90 ]; do
 			valid_ip "$GW" || GW=$(echo "$ST_IP" | sed 's/\.[0-9]*$/.1/')
 			save_lease "$ST_IP" "$GW"
 			apply_lease "$ST_IP" "$GW"
+			start_monitor "$ST_IP" "$GW"
 			exit 0
 		fi
 		if [ "$ST_MODE" = "AP" ] && [ "$i" -ge 3 ]; then
@@ -79,6 +168,7 @@ if [ "$fails" -ge 15 ]; then
 					GW=$(echo "$cand" | sed 's/\.[0-9]*$/.1/')
 					save_lease "$cand" "$GW"
 					apply_lease "$cand" "$GW"
+					start_monitor "$cand" "$GW"
 					exit 0
 					;;
 			esac

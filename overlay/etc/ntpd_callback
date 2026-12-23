@@ -33,6 +33,11 @@ case "$action" in
 	periodic)
 		a=${offset#-}; a=${a%%.*}
 		case "$a" in ''|*[!0-9]*) a=99 ;; esac
+		# an unsynced daemon (stratum 16) reports offset 0.000000 every poll:
+		# that is not a confirmed clock, never save or push it
+		st=${stratum:-16}
+		case "$st" in ''|*[!0-9]*) st=16 ;; esac
+		[ "$st" -lt 16 ] || a=99
 		if [ "$a" -lt 1 ]; then
 			[ -e /run/ntp.saved ] || { touch /run/ntp.small; save_last; }
 			push_mcu

@@ -78,9 +78,29 @@ else
 	done
 fi
 
+# A daemon that came up before the network can sit at stratum 16 for good while
+# a fresh query works: after 60 s, ask the servers directly every 30 s.
+ntp_oneshot() {
+	track
+	timeout 20 /usr/sbin/ntpd -n -q -N >/dev/null 2>&1 || return 1
+	track
+	log "one-shot ntpd query set the clock"
+	return 0
+}
+
 if [ "$source" = "unavailable" ]; then
 	i=0
+	t0=$(cut -d. -f1 /proc/uptime)
+	next=$((t0 + 60))
 	while [ "$i" -lt 75 ]; do
+		up=$(cut -d. -f1 /proc/uptime)
+		if [ "$up" -ge "$next" ] && next=$((up + 30)) && ntp_oneshot; then
+			source="ntp"
+			# the daemon is evidently stuck: restart it so later polls and
+			# steps reach ntpd_callback again
+			grep -qs '^stratum=16' /run/sync_status && /etc/init.d/S49ntpd restart >/dev/null 2>&1 &
+			break
+		fi
 		if [ -e /run/sync_success ]; then
 			# 'stratum' can precede the step: wait for ntpd to step the
 			# clock or report a sub-second offset before trusting it
@@ -105,7 +125,15 @@ if [ "$source" = "unavailable" ]; then
 	last=$(cat "$LAST" 2>/dev/null)
 	case "$last" in
 		''|*[!0-9]*) ;;
-		*) track; date -s "@$last" >/dev/null 2>&1 && source="last-known"; track ;;
+		*)
+			# forward only: the running clock already started from last-known
+			# (F00aclock) and has been counting since; never step it back
+			if [ "$last" -gt "$(date +%s)" ]; then
+				track; date -s "@$last" >/dev/null 2>&1 && source="last-known"; track
+			else
+				source="last-known-kept"
+			fi
+			;;
 	esac
 fi
 
@@ -129,6 +157,8 @@ case "$source" in
 		echo "$new" > "$LAST.tmp" 2>/dev/null && mv -f "$LAST.tmp" "$LAST" 2>/dev/null || true
 		;;
 esac
+# an NTP-set clock goes to the MCU at once (the callback only pushes on daemon events)
+[ "$source" = "ntp" ] && [ -x /usr/bin/mcu-time ] && /usr/bin/mcu-time -p >/dev/null 2>&1
 log "done source=$source old=$old new=$new steps=$STEPS sync_up=$sync_up"
 
 if [ "$new" -gt "$old" ] && [ "$new" -ge 1577836800 ]; then

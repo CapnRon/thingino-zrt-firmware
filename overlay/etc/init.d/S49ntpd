@@ -56,7 +56,11 @@ start() {
 		echo -c 240 -e "- Portal mode. Skip sync time"
 	else
 		echo -c 240 -e "- Sync time"
-		( ntpd -q -N && touch /run/sync_success ) &
+		# exit 0 means the clock was set: tell clock-service (the one-shot
+		# does not run ntpd_callback, so no other step flag appears).  -n is
+		# required: without it ntpd forks and the parent exits 0 at once,
+		# before the child has set anything.
+		( ntpd -n -q -N && touch /run/sync_success /run/ntp.stepped ) &
 	fi
 }
 
