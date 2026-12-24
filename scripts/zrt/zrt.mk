@@ -33,7 +33,11 @@ define ZRT_INSTALL_ATBM
 		echo "zrt: installed ATBM driver -> $$(md5sum $(OUTPUT_DIR)/target/usr/lib/modules/$$KVER/extra/atbm6461_wifi_sdio.ko | cut -c1-8)"; fi
 endef
 
-$(ZRT_IMAGES)/rootfs.cpio: $(ZRT_INIT)
+# Overlay files are copied in by target-finalize, so an overlay-only change has
+# to rebuild rootfs.cpio (and with it system.squashfs) on 'make pack'.
+ZRT_OVERLAY_FILES := $(shell find $(BR2_EXTERNAL)/overlay -type f 2>/dev/null)
+
+$(ZRT_IMAGES)/rootfs.cpio: $(ZRT_INIT) $(ZRT_OVERLAY_FILES)
 	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) target-finalize)
 	find $(OUTPUT_DIR)/target -name '*make\[2\]*' -exec rm -rf {} + 2>/dev/null || true
 	$(ZRT_INSTALL_ATBM)
@@ -110,14 +114,20 @@ $(ZRT_IMAGES)/zrt-spl.bin: $(ZRT_BOOT_BLOB)
 ZRT_DATA_DIR   := $(BR2_EXTERNAL)/package/thingino-zrt-data/data-overlay
 ZRT_DATA       := $(ZRT_IMAGES)/zrt-data.jffs2
 ZRT_DATA_FILES := $(shell find $(ZRT_DATA_DIR) 2>/dev/null)
+# mkfs.jffs2 has to pack nodes in the erase size the kernel's jz_sfc driver
+# reports (JFFS2_ERASE_BLOCK from the top Makefile, 32 KiB on this kernel).
+# With 64 KiB the kernel drops every node crossing a 32 KiB boundary and
+# files read back corrupted. check-jffs2-erase.py enforces it.
 
 $(ZRT_DATA): $(ZRT_DATA_FILES) $(ZRT_IMAGES)/rootfs.cpio
 	@MKJ=$$(for p in $(OUTPUT_DIR)/per-package/host-mtd/host/sbin/mkfs.jffs2 $(HOST_DIR)/sbin/mkfs.jffs2; do \
 		[ -x "$$p" ] && { echo "$$p"; break; }; done); \
 	[ -n "$$MKJ" ] || { echo "zrt: mkfs.jffs2 not found" >&2; exit 1; }; \
-	$$MKJ --little-endian --squash --eraseblock=0x10000 --no-cleanmarkers \
+	[ -n "$(JFFS2_ERASE_BLOCK)" ] || { echo "zrt: JFFS2_ERASE_BLOCK unset" >&2; exit 1; }; \
+	$$MKJ --little-endian --squash --eraseblock=$(JFFS2_ERASE_BLOCK) --no-cleanmarkers \
 		--root=$(ZRT_DATA_DIR) --output=$@
 	$(SCRIPTS_DIR)/check-jffs2-cleanmarkers.sh $@
+	python3 $(BR2_EXTERNAL)/scripts/zrt/check-jffs2-erase.py $@ $(JFFS2_ERASE_BLOCK)
 	@echo "zrt: zrt-data.jffs2 $$(stat -c%s $@) bytes from $(ZRT_DATA_DIR)"
 
 $(FIRMWARE_BIN_FULL): $(ZRT_IMAGES)/zrt-spl.bin $(ZRT_TAG) $(ZRT_KERNEL) $(ZRT_ROOTFS) $(ZRT_SYSTEM) $(ZRT_DATA) $(BR2_EXTERNAL)/scripts/zrt/assemble_zrt_image.sh
