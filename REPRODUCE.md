@@ -20,13 +20,28 @@ git submodule update --init                       # buildroot @ 91ec4879
 ```
 
 Host prerequisites are the normal Thingino ones (see `README.md` /
-`docs/`). Buildroot builds its own cross toolchain (GCC 16.2.0, uClibc).
+`docs/`). The build host must be **x86_64**, because the pinned toolchain
+below is an x86_64-hosted cross compiler.
 
 ## 2. Build the firmware image
 
 ```
-make pack CAMERA=wansview_a1_t23zn_zrt
+make fast CAMERA=wansview_a1_t23zn_zrt
 ```
+
+`make fast` configures, builds and packs, which is what a first build needs.
+After that, `make pack CAMERA=wansview_a1_t23zn_zrt` rebuilds and repacks an
+already configured tree.
+
+**Toolchain pin.** Thingino normally downloads its cross toolchain from the
+`toolchain-x86_64` release of `themactep/thingino-firmware`, and that release
+is replaced in place (the asset was rebuilt 2026-12-20). The ZRT defconfig
+therefore points `BR2_TOOLCHAIN_EXTERNAL_URL` at a fixed copy: release
+[`toolchain-zrt-2026-12-05`](https://github.com/CapnRon/thingino-zrt-firmware/releases/tag/toolchain-zrt-2026-12-05)
+of this repository, the exact tarball the reference image was built with
+(GCC 16.2.0, uClibc 1.0.59; sha256 `5deed349736d…`). Buildroot does not
+hash-check custom toolchains, so `package/zrt-toolchain` checks the sha256
+before unpacking, and a different tarball stops the build.
 
 **Kernel pin.** Thingino normally builds the current head of
 `gtxaspec/thingino-linux` branch `ingenic-t31`, and that head has moved on since
@@ -65,6 +80,7 @@ All outside sources are pinned to public commits:
 | Component | Source | Pin | Local patches |
 |---|---|---|---|
 | Buildroot | `themactep/buildroot` (submodule) | `91ec4879` | — |
+| Cross toolchain | release `toolchain-zrt-2026-12-05` (this repo) | sha256 `5deed349…` (checked) | — |
 | Linux 3.10.14 | `gtxaspec/thingino-linux` `ingenic-t31` | `cb36bc51` (pinned in `kernels/ingenic.mk`) | `package/all-patches/linux/3.10.14/` (incl. 0210 ZRT fast ISP, 0214/0215) |
 | ISP driver | `Lu-Fi/open-tx-isp` | `ccc96be9` | `package/open-tx-isp/0002…0020` (19) |
 | IMP library | `Lu-Fi/openimp` | `3bc32a10` | `package/openimp/0001…0007` |
@@ -103,7 +119,7 @@ cp u-boot-with-tpl-lzma.bin <firmware>/package/thingino-zrt-data/files/zrt-spl.b
 ```
 
 `<firmware-output>` is the step-2 output directory, so the SPL is built with
-the same Buildroot GCC 16.2.0. With that compiler the output matches the
+the same pinned toolchain (GCC 16.2.0). With that compiler the output matches the
 checked-in blob byte for byte. In the u-boot-zrt repo, tag
 `zrt-state-2026-12-22-adopt1` (`1c982803`) is the SPL that starts the sensor
 without the RISC-V firmware. `1631ff6c` adds the exposure-seed `zrt_seed=`

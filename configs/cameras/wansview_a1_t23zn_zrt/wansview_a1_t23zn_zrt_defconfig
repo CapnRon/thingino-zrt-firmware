@@ -56,3 +56,8 @@ BR2_LINUX_KERNEL_MAKEOPTS="ZRT_ENV_SENSOR=os02g10 ZRT_ENV_IVDC_MODE=un-direct"
 BR2_PACKAGE_THINGINO_WEBUI_PARANOID=y
 BR2_PACKAGE_ZRT_PREROLL=y
 BR2_PACKAGE_ZRT_SEED=y
+
+# Pinned toolchain (x86_64 build host): Thingino's toolchain-x86_64 release is
+# replaced in place, so ZRT builds use a fixed copy. package/zrt-toolchain
+# checks its sha256. See REPRODUCE.md.
+BR2_TOOLCHAIN_EXTERNAL_URL="https://github.com/CapnRon/thingino-zrt-firmware/releases/download/toolchain-zrt-2026-12-05/thingino-toolchain-x86_64_xburst1_uclibc_gcc16-linux-mipsel.tar.gz"
