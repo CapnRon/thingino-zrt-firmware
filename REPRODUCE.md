@@ -191,9 +191,11 @@ first boot:
   user overlay (Wi-Fi settings, identity) and re-delivers the bundle. That
   costs one extra reboot on first boot.
 
-Still open: the 55555 listener is not armed after an MCU boot until
-`AT+NET_WAKE` is sent (to be wired into `S98wakeprov`/`pwrman`). Without the
-patched MCU firmware, PIR wake and the stock cloud keepalive wake still work.
+On every boot `S98wakeprov` sends `AT+NET_WAKE` with `atbm-at`, which arms
+the MCU's 55555 listener. An MCU boot clears the listener, and the script runs
+after `S11mcuflash`. `HTTP_WAKE=0` in `/etc/pwrman.conf` turns it off, and the
+result is logged in `/var/log/wakeprov.log`. Without the patched MCU firmware,
+PIR wake and the stock cloud keepalive wake still work.
 
 ## Expected fast-start (second boot, PIR wake, stopwatch from PIR)
 

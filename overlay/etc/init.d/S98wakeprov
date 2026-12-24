@@ -10,13 +10,41 @@
 # Server: WAKE_SERVER / WAKE_PORT in /etc/pwrman.conf.
 # Identity (per camera, never in the image): /overlay/etc/zrt/identity, else
 # /mnt/mmcblk0p1/zrt/identity (survives a reflash), with DID=, MODE=, CODE=.
+#
+# HTTP wake: with the patched MCU firmware (contrib/mcu-wake-patch, flashed
+# once by S11mcuflash) a GET to http://<camera>:55555/ wakes the SoC. The MCU
+# listener is armed by AT+NET_WAKE, and an MCU boot clears it, so it is sent on
+# every boot, after S11mcuflash. On stock MCU firmware the command is unknown
+# and only logged. HTTP_WAKE=0 in /etc/pwrman.conf turns it off.
 
 CONF=/etc/pwrman.conf
 LOG=/var/log/wakeprov.log
 
+arm_http_wake() {
+	[ "${HTTP_WAKE:-1}" = 1 ] || return 0
+	[ -x /usr/bin/atbm-at ] || return 0
+	(
+		i=0
+		while [ $i -lt 6 ]; do
+			# atbm-at exits 0 whenever it opened /dev/atbm_ioctl; the ioctl
+			# result is only in its output: fw_at '<cmd>' ret=N errno=E
+			out=$(/usr/bin/atbm-at "AT+NET_WAKE" 2>&1)
+			echo "$(date -u '+%F %T') $out" >> "$LOG"
+			if echo "$out" | grep -q ' ret=0 '; then
+				logger -t wakeprov "AT+NET_WAKE sent to the MCU (HTTP wake on port 55555 with the patched MCU firmware)"
+				exit 0
+			fi
+			i=$((i + 1))
+			sleep 5
+		done
+		logger -t wakeprov "AT+NET_WAKE could not be sent to the MCU"
+	) &
+}
+
 start() {
-	[ -x /usr/bin/mcu-cmd ] || return 0
 	[ -r "$CONF" ] && . "$CONF"
+	arm_http_wake
+	[ -x /usr/bin/mcu-cmd ] || return 0
 	[ -n "$WAKE_SERVER" ] || return 0
 	(
 		# The card may mount a little later than this script runs.

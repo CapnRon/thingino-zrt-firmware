@@ -56,5 +56,8 @@ Reference outputs: bundle `mcu_fw_wake.bin` 680,984 B, md5
 Revert: put the stock 1.0.6u7 bundle at `/etc/mcu_fw_wake.bin` and reboot,
 or flash the stock CODE2 over the MCU UART with `atbm6461-flasher`.
 
-The 55555 listener is not armed after an MCU boot until `AT+NET_WAKE` is sent.
-Wiring that into `S98wakeprov`/`pwrman` is still open.
+An MCU boot clears the 55555 listener. `/etc/init.d/S98wakeprov` re-arms it
+on every SoC boot by sending `AT+NET_WAKE` through `atbm-at` (`/dev/atbm_ioctl`
+ioctl `0x8004791c`). It retries for up to 30 s, logs to
+`/var/log/wakeprov.log`, and is turned off with `HTTP_WAKE=0` in
+`/etc/pwrman.conf`.
