@@ -25,14 +25,15 @@ Host prerequisites are the normal Thingino ones (see `README.md` /
 ## 2. Build the firmware image
 
 ```
-make pack CAMERA=wansview_a1_t23zn_zrt \
-    KERNEL_HASH=cb36bc519d40a1d513605859d0eaa23d492a7595
+make pack CAMERA=wansview_a1_t23zn_zrt
 ```
 
-**Pass `KERNEL_HASH`.** `kernels/ingenic.mk` picks the kernel from
-`gtxaspec/thingino-linux` branch `ingenic-t31`, and `thingino.mk` uses the
-branch's *current* head unless you set `KERNEL_HASH`. The reference image used
-`cb36bc519d40` (2026-11-22), and the branch has moved on since then.
+**Kernel pin.** Thingino normally builds the current head of
+`gtxaspec/thingino-linux` branch `ingenic-t31`, and that head has moved on since
+the reference image was built. For ZRT boards (`BR2_THINGINO_BOOT_ZRT=y`),
+`kernels/ingenic.mk` therefore pins `KERNEL_HASH ?= cb36bc519d40…` (2026-11-22),
+the commit the reference image was built from. Passing `KERNEL_HASH=<sha>` on
+the command line overrides the pin.
 
 Output:
 `output/<git-branch>/wansview_a1_t23zn_zrt-3.10.14-uclibc/images/thingino-wansview_a1_t23zn_zrt.bin`
@@ -64,7 +65,7 @@ All outside sources are pinned to public commits:
 | Component | Source | Pin | Local patches |
 |---|---|---|---|
 | Buildroot | `themactep/buildroot` (submodule) | `91ec4879` | — |
-| Linux 3.10.14 | `gtxaspec/thingino-linux` `ingenic-t31` | `cb36bc51` (pass `KERNEL_HASH`) | `package/all-patches/linux/3.10.14/` (incl. 0210 ZRT fast ISP, 0214/0215) |
+| Linux 3.10.14 | `gtxaspec/thingino-linux` `ingenic-t31` | `cb36bc51` (pinned in `kernels/ingenic.mk`) | `package/all-patches/linux/3.10.14/` (incl. 0210 ZRT fast ISP, 0214/0215) |
 | ISP driver | `Lu-Fi/open-tx-isp` | `ccc96be9` | `package/open-tx-isp/0002…0020` (19) |
 | IMP library | `Lu-Fi/openimp` | `3bc32a10` | `package/openimp/0001…0007` |
 | Streamer | `gtxaspec/raptor` | `eea0972f` | `package/thingino-raptor/*.patch` (8) |

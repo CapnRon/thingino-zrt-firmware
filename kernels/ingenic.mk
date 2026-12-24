@@ -10,6 +10,13 @@
 
 KERNEL_SITE := https://github.com/gtxaspec/thingino-linux
 
+# ZRT boards build against the kernel commit the ZRT patches (0210 fast ISP,
+# 0214/0215) were made and tested on, not the branch head, so that a fresh
+# clone builds the same kernel. KERNEL_HASH=... on the command line overrides.
+ifeq ($(BR2_THINGINO_BOOT_ZRT),y)
+KERNEL_HASH ?= cb36bc519d40a1d513605859d0eaa23d492a7595
+endif
+
 # What a board gets when its defconfig names no version.
 ifeq ($(KERNEL_VERSION),)
 ifneq ($(filter xburst2,$(SOC_ARCH))$(filter t33,$(SOC_FAMILY)),)
