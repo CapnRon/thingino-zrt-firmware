@@ -100,6 +100,7 @@ Checked-in binary inputs (`package/thingino-zrt-data/files/`):
 | `zrt-spl.bin` | `0348353aa53d08c718a0332824190e26` (363,285 B) | open U-Boot TPL+SPL, built from u-boot-zrt `1631ff6c` (§4) |
 | `zrt-tag-base.bin` | `b1fe1ce1…` | stock V1 A1 tag; `make_zrt_tag.sh` rewrites CMDL/BTIF/ENV for the layout below |
 | `zrt-base-16m.bin` | `9a149caa…` | 16 MiB base image the assembler starts from |
+| `data-overlay/root/etc/mcu_fw_wake.bin` | `8453873dc7230ae61556253592e93053` (680,984 B) | patched ATBM6461 MCU firmware bundle (stock 1.0.6u7 + HTTP wake), see §8 and `contrib/mcu-wake-patch/` |
 | `atbm6461_wifi_sdio.ko` | `8ca7bf95…` | vendor ATBM6461 SDIO Wi-Fi driver (no source available): the Septekon build of the stock Wansview driver (stock + a `wsm_cmd_send` length check), vermagic patched to this kernel. Installed over the `wifi-atbm6461` package module; see `BR2_PACKAGE_THINGINO_ZRT_ATBM_STOCK` |
 
 No `local.mk` or `*_OVERRIDE_SRCDIR` is used. `overrides/` is empty.
@@ -134,7 +135,7 @@ bootarg on top of it.
 | kernel | 0x0E0000 | 2560 KiB | uImage (jzlzma) |
 | rootfs | 0x360000 | 1280 KiB | initramfs (jzlzma): tx-isp, sensor, IQ |
 | system | 0x4A0000 | 6016 KiB | squashfs |
-| data | 0xA80000 | 5632 KiB | jffs2, left blank (0xFF) by the image |
+| data | 0xA80000 | 5632 KiB | jffs2 user overlay (`zrt-data.jffs2`, built from `package/thingino-zrt-data/data-overlay/`); the rest is 0xFF |
 
 `scripts/zrt/assemble_zrt_image.sh` places the slots.
 
@@ -168,16 +169,31 @@ Notes:
 - **`overlay/etc/pwrman.conf`:** `WAKE_SERVER` is the reference LAN's
   address. Change it to your own.
 
-## 8. MCU firmware (ATBM6461), separate from this image
+## 8. MCU firmware (ATBM6461): flashed once from the data overlay
 
-This image runs on the **stock** ATBM6461 MCU firmware (1.0.6u7). PIR wake
-and the stock cloud/dashboard network wake work with it.
+The image carries a patched MCU firmware bundle and flashes it to the MCU on
+first boot:
 
-The serverless LAN wake (`S98wakeprov` / `mcu-cmd` sending `AT+NET_WAKE`, a
-token on TCP 55555) also needs a patched MCU CODE2 image. That image is **not**
-part of this repository or its build, so a camera built from this repository
-alone has no serverless LAN wake. The image is flashed to the MCU over its
-UART with the `atbm6461-flasher` tool (branch `mcu-flash-wake-entry`).
+- The data partition is a jffs2 image of the user overlay (upperdir
+  `/overlay/root`) holding `root/etc/mcu_fw_wake.bin`, md5 `8453873d…`
+  (680,984 B). On the camera it appears as `/etc/mcu_fw_wake.bin`.
+- `/etc/init.d/S11mcuflash` (system image, runs after `S10atbm-wdt`) flashes it
+  with `mcu_test --upgrade_fw`, deletes it on success and reboots. With no
+  bundle present it does nothing. No version check: placing a new bundle at
+  `/etc/mcu_fw_wake.bin` flashes it once on the next boot. Log:
+  `/etc/mcu_wake_flash.log`.
+- The bundle is stock MCU firmware 1.0.6u7 plus the HTTP wake patch (rev3): a
+  `GET` to `http://<camera>:55555/` wakes a sleeping SoC, and `AT+NET_WAKE`
+  arms that listener. Sources, the builder and the test record are in
+  `contrib/mcu-wake-patch/`. The redirect address `https://192.168.2.128/` is
+  built into the bundle.
+- Flashing a full image over DFU rewrites the data partition, so it erases the
+  user overlay (Wi-Fi settings, identity) and re-delivers the bundle. That
+  costs one extra reboot on first boot.
+
+Still open: the 55555 listener is not armed after an MCU boot until
+`AT+NET_WAKE` is sent (to be wired into `S98wakeprov`/`pwrman`). Without the
+patched MCU firmware, PIR wake and the stock cloud keepalive wake still work.
 
 ## Expected fast-start (second boot, PIR wake, stopwatch from PIR)
 

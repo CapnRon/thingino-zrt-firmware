@@ -1,0 +1,46 @@
+#!/bin/sh
+# S11mcuflash -- one-shot ATBM6461 MCU firmware update from the overlay.
+#
+# If /etc/mcu_fw_wake.bin exists, flash it through the SoC's atbm ioctl
+# (rtos_cmd_mcu_upgrade via mcu_test --upgrade_fw), delete the bundle on
+# success, and reboot so the MCU and WiFi re-initialise cleanly.
+# Runs early (after S10atbm-wdt), before network/wpa_supplicant/pwrman.
+
+BUNDLE=/etc/mcu_fw_wake.bin
+LOG=/etc/mcu_wake_flash.log
+
+[ -e "$BUNDLE" ] || exit 0
+
+log() { printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$LOG"; }
+
+log "found $BUNDLE ($(wc -c < "$BUNDLE") bytes); waiting for MCU"
+
+i=0
+while [ "$i" -lt 150 ]; do
+	/usr/bin/mcu_test --version >/dev/null 2>&1 && break
+	i=$((i + 1))
+	sleep 0.1
+done
+
+j=0
+while [ "$j" -lt 100 ]; do
+	/usr/bin/mcu_test --wdt_disable >/dev/null 2>&1 && break
+	j=$((j + 1))
+	sleep 0.1
+done
+
+log "flashing via mcu_test --upgrade_fw"
+/usr/bin/mcu_test --upgrade_fw="$BUNDLE" >> "$LOG" 2>&1
+rc=$?
+log "upgrade_fw rc=$rc"
+
+if [ "$rc" -eq 0 ]; then
+	rm -f "$BUNDLE"
+	sync
+	log "flash OK: bundle removed; rebooting"
+	sleep 1
+	reboot
+else
+	log "flash FAILED: keeping bundle for next boot"
+fi
+exit 0

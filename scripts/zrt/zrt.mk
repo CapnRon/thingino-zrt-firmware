@@ -100,10 +100,30 @@ ZRT_BOOT_BLOB := $(BR2_EXTERNAL)/package/thingino-zrt-data/files/zrt-spl.bin
 $(ZRT_IMAGES)/zrt-spl.bin: $(ZRT_BOOT_BLOB)
 	install -D -m 0644 $< $@
 
-$(FIRMWARE_BIN_FULL): $(ZRT_IMAGES)/zrt-spl.bin $(ZRT_TAG) $(ZRT_KERNEL) $(ZRT_ROOTFS) $(ZRT_SYSTEM) $(BR2_EXTERNAL)/scripts/zrt/assemble_zrt_image.sh
+# Data partition: a jffs2 image of the user overlay (upperdir /overlay/root)
+# instead of a blank partition. Ships one-shot files such as
+# root/etc/mcu_fw_wake.bin, which S11mcuflash flashes to the ATBM6461 MCU
+# on first boot and then deletes. Same mkfs.jffs2 settings as Thingino's
+# data image (Makefile.utils): 64 KiB erase blocks (jz_sfc NOR) and no
+# cleanmarkers, so the empty blocks stay all-0xFF and jffs2 erases them
+# itself on first mount.
+ZRT_DATA_DIR   := $(BR2_EXTERNAL)/package/thingino-zrt-data/data-overlay
+ZRT_DATA       := $(ZRT_IMAGES)/zrt-data.jffs2
+ZRT_DATA_FILES := $(shell find $(ZRT_DATA_DIR) 2>/dev/null)
+
+$(ZRT_DATA): $(ZRT_DATA_FILES) $(ZRT_IMAGES)/rootfs.cpio
+	@MKJ=$$(for p in $(OUTPUT_DIR)/per-package/host-mtd/host/sbin/mkfs.jffs2 $(HOST_DIR)/sbin/mkfs.jffs2; do \
+		[ -x "$$p" ] && { echo "$$p"; break; }; done); \
+	[ -n "$$MKJ" ] || { echo "zrt: mkfs.jffs2 not found" >&2; exit 1; }; \
+	$$MKJ --little-endian --squash --eraseblock=0x10000 --no-cleanmarkers \
+		--root=$(ZRT_DATA_DIR) --output=$@
+	$(SCRIPTS_DIR)/check-jffs2-cleanmarkers.sh $@
+	@echo "zrt: zrt-data.jffs2 $$(stat -c%s $@) bytes from $(ZRT_DATA_DIR)"
+
+$(FIRMWARE_BIN_FULL): $(ZRT_IMAGES)/zrt-spl.bin $(ZRT_TAG) $(ZRT_KERNEL) $(ZRT_ROOTFS) $(ZRT_SYSTEM) $(ZRT_DATA) $(BR2_EXTERNAL)/scripts/zrt/assemble_zrt_image.sh
 	@cd $(OUTPUT_DIR)/build/linux-* && sh ./scripts/ingenic_hardlzma/ingenic_mkinfo.sh arch/mips/boot/uImage.jzlzma && cp -f arch/mips/boot/uImage.jzlzma $(ZRT_KERNEL) && echo "zrt: kernel comp=$$(od -An -tx1 -j31 -N1 $(ZRT_KERNEL) | tr -d ' ')"
 	$(BR2_EXTERNAL)/scripts/zrt/assemble_zrt_image.sh \
-		$(ZRT_IMAGES)/zrt-spl.bin $(ZRT_TAG) $(ZRT_KERNEL) $(ZRT_ROOTFS) $(ZRT_SYSTEM) $@
+		$(ZRT_IMAGES)/zrt-spl.bin $(ZRT_TAG) $(ZRT_KERNEL) $(ZRT_ROOTFS) $(ZRT_SYSTEM) $@ $(ZRT_DATA)
 
 # The stock pack metadata assumes the standard U-Boot/env/rootfs partition
 # variables.  The ZRT aligned image has boot/tag/kernel/rootfs/system/data,
