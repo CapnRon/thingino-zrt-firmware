@@ -36,10 +36,14 @@ config BR2_PACKAGE_THINGINO_ZRT_LZMA_LEVEL
 	  5/7 = larger dictionaries, better ratio, needs a boot test.
 
 config BR2_PACKAGE_THINGINO_ZRT_ATBM_STOCK
-	string "Path to the stock ATBM6461 .ko (vermagic-patched to the Thingino kernel)"
+	string "Path to the ATBM6461 .ko (vermagic-patched to the Thingino kernel)"
 	default "package/thingino-zrt-data/files/atbm6461_wifi_sdio.ko"
 	depends on BR2_THINGINO_BOOT_ZRT
 	help
-	  Replaces the wifi-atbm6461 package module at pack time. The stock unit
-	  driver (e.g. md5 65971e25 -> f7a55b6c pike-patched) is the ABI-verified
-	  pairing for the MCU; the package driver is not a drop-in.
+	  Replaces the wifi-atbm6461 package module after every target-finalize.
+	  The default is the vendor 6461 driver from the Septekon build of the
+	  same firmware (md5 ea405b5f, vermagic patched to pike -> 8ca7bf95): it
+	  is the stock Wansview driver (65971e25, pike-patched f7a55b6c) plus a
+	  length check in wsm_cmd_send. Either is the ABI-verified pairing for
+	  the MCU firmware. The wifi-atbm6461 package driver (an older 2024-12
+	  vendor build) is not a drop-in.

@@ -100,7 +100,7 @@ Checked-in binary inputs (`package/thingino-zrt-data/files/`):
 | `zrt-spl.bin` | `0348353aa53d08c718a0332824190e26` (363,285 B) | open U-Boot TPL+SPL, built from u-boot-zrt `1631ff6c` (§4) |
 | `zrt-tag-base.bin` | `b1fe1ce1…` | stock V1 A1 tag; `make_zrt_tag.sh` rewrites CMDL/BTIF/ENV for the layout below |
 | `zrt-base-16m.bin` | `9a149caa…` | 16 MiB base image the assembler starts from |
-| `atbm6461_wifi_sdio.ko` | `f7a55b6c…` | stock ATBM6461 SDIO Wi-Fi driver (no source available) |
+| `atbm6461_wifi_sdio.ko` | `8ca7bf95…` | vendor ATBM6461 SDIO Wi-Fi driver (no source available): the Septekon build of the stock Wansview driver (stock + a `wsm_cmd_send` length check), vermagic patched to this kernel. Installed over the `wifi-atbm6461` package module; see `BR2_PACKAGE_THINGINO_ZRT_ATBM_STOCK` |
 
 No `local.mk` or `*_OVERRIDE_SRCDIR` is used. `overrides/` is empty.
 

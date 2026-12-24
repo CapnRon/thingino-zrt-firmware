@@ -21,14 +21,22 @@ ZRT_INIT       := $(BR2_EXTERNAL)/scripts/zrt/zrt-init.sh
 # the initrd container replaces the squashfs rootfs
 ROOTFS_BIN := $(ZRT_ROOTFS)
 
-$(ZRT_IMAGES)/rootfs.cpio: $(ZRT_INIT)
-	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) target-finalize)
-	find $(OUTPUT_DIR)/target -name '*make\[2\]*' -exec rm -rf {} + 2>/dev/null || true
-	@KVER=$$(ls $(OUTPUT_DIR)/target/usr/lib/modules/ | head -1); \
+# Install the ZRT ATBM6461 driver (BR2_PACKAGE_THINGINO_ZRT_ATBM_STOCK) over
+# the wifi-atbm6461 package's module. With per-package directories every
+# target-finalize rebuilds target/ from the packages' own copies and puts the
+# package module back, so this runs after each target-finalize.
+define ZRT_INSTALL_ATBM
+@KVER=$$(ls $(OUTPUT_DIR)/target/usr/lib/modules/ | head -1); \
 	if [ -n '$(ZRT_ATBM_STOCK)' ] && [ -n "$$KVER" ]; then \
 		mkdir -p $(OUTPUT_DIR)/target/usr/lib/modules/$$KVER/extra && \
 		cp -f '$(ZRT_ATBM_STOCK)' $(OUTPUT_DIR)/target/usr/lib/modules/$$KVER/extra/atbm6461_wifi_sdio.ko && \
-		echo "zrt: installed stock ATBM -> $$(md5sum $(OUTPUT_DIR)/target/usr/lib/modules/$$KVER/extra/atbm6461_wifi_sdio.ko | cut -c1-8)"; fi
+		echo "zrt: installed ATBM driver -> $$(md5sum $(OUTPUT_DIR)/target/usr/lib/modules/$$KVER/extra/atbm6461_wifi_sdio.ko | cut -c1-8)"; fi
+endef
+
+$(ZRT_IMAGES)/rootfs.cpio: $(ZRT_INIT)
+	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) target-finalize)
+	find $(OUTPUT_DIR)/target -name '*make\[2\]*' -exec rm -rf {} + 2>/dev/null || true
+	$(ZRT_INSTALL_ATBM)
 	@KDIR=$$(ls -d $(OUTPUT_DIR)/build/linux-*/ | head -1); KVER=$$(ls $(OUTPUT_DIR)/target/usr/lib/modules/ | head -1); \
 	M=$(OUTPUT_DIR)/target/usr/lib/modules/$$KVER; \
 	keep=$$(cat $$KDIR/modules.order 2>/dev/null | xargs -n1 basename 2>/dev/null | tr '\n' ' '); \
@@ -73,6 +81,7 @@ $(ZRT_SYSTEM): $(ZRT_IMAGES)/rootfs.cpio
 	# Always re-finalize: overlay and package finalize hooks must be current
 	# before the squashfs is packed (the target is not rebuilt otherwise).
 	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) target-finalize)
+	$(ZRT_INSTALL_ATBM)
 	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) host-squashfs)
 	@if grep -q "^BR2_PACKAGE_THINGINO_WEBUI_PARANOID=y" $(OUTPUT_DIR)/.config 2>/dev/null; then \
 		python3 $(BR2_EXTERNAL)/package/thingino-webui/scripts/apply_paranoid_mode.py $(OUTPUT_DIR)/target/var/www; \
