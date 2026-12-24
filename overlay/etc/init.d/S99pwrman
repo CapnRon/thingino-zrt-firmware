@@ -14,8 +14,9 @@ start() {
 }
 
 stop() {
+	# pwrman is a shell script: -x would not match the running /bin/sh.
 	if [ -f "$PIDFILE" ]; then
-		start-stop-daemon -K -p "$PIDFILE" -x "$DAEMON" 2>/dev/null || true
+		kill "$(cat "$PIDFILE")" 2>/dev/null || true
 		rm -f "$PIDFILE"
 	fi
 }

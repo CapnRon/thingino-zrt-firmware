@@ -1,110 +1,157 @@
 #!/bin/sh
-# pwrman -- idle sleep manager, PIR + selected network wake profile.
+# pwrman -- put the camera to sleep when nobody needs it; the PIR wakes it.
+#
+# Stays awake for at least MIN_AWAKE seconds after boot, then sleeps after
+# IDLE_TIMEOUT seconds without activity. Activity is PIR motion (MCU RTOS
+# command 89 = PIR status; the SoC gets no PIR interrupt of its own), an
+# established ssh/web/RTSP session, or a hold file. The sleep itself is
+# /usr/bin/pwrman-sleep.
 
-CONF=/etc/pwrman.conf
+CONF=${PWRMAN_CONF:-/etc/pwrman.conf}
 [ -r "$CONF" ] && . "$CONF"
 
-MCU=${MCU:-$(command -v mcu_test 2>/dev/null || echo /usr/bin/mcu_test)}
+ENABLED=${ENABLED:-0}
+MIN_AWAKE=${MIN_AWAKE:-180}
+IDLE_TIMEOUT=${IDLE_TIMEOUT:-120}
+ACTIVE_PORTS=${ACTIVE_PORTS:-"22 554 555"}
+WEB_PORTS=${WEB_PORTS:-"80 443"}
+WEB_WINDOW=${WEB_WINDOW:-60}
+WEB_MIN_HITS=${WEB_MIN_HITS:-3}
+POLL=${POLL:-1}
+
+MCU=/usr/bin/mcu_test
 SLEEP=/usr/bin/pwrman-sleep
-LOG=/var/log/pwrman.log
 RUN=/run/pwrman
-LOCK=/run/pwrman.lock
-PIDFILE=$RUN/pwrman.pid
+LOG=/var/log/pwrman.log
 
 mkdir -p "$RUN" /var/log
 log() {
-	printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "$LOG"
+	echo "$(date -u '+%F %T') up=$(cut -d' ' -f1 /proc/uptime) $*" >> "$LOG"
+	logger -t pwrman "$*"
 }
-now() {
-	cut -d. -f1 /proc/uptime
+up() { cut -d. -f1 /proc/uptime; }
+
+[ "$ENABLED" = 1 ] || { log "disabled in $CONF"; exit 0; }
+[ -x "$MCU" ] && [ -x /usr/bin/mcu-cmd ] && [ -x "$SLEEP" ] || { log "mcu_test, mcu-cmd or pwrman-sleep missing"; exit 1; }
+
+# True if the MCU saw PIR motion (open mcu-cmd, RTOS cmd 89).
+pir_active() {
+	[ "$(/usr/bin/mcu-cmd pir 2>/dev/null)" = 1 ]
 }
-cleanup() {
-	rm -f "$PIDFILE"
-	rmdir "$LOCK" 2>/dev/null || true
+
+hexports() { for p in "$@"; do printf ' %04X' "$p"; done; }
+ACTIVE_HEX=$(hexports $ACTIVE_PORTS)
+WEB_HEX=$(hexports $WEB_PORTS)
+
+# Established TCP sessions on ACTIVE_PORTS (ssh, RTSP), IPv4 and IPv6.
+sessions() {
+	awk -v ports="$ACTIVE_HEX" '
+		BEGIN { n = split(ports, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+		FNR > 1 && $4 == "01" { split($2, l, ":"); if (l[2] in want) c++ }
+		END { print c + 0 }' /proc/net/tcp /proc/net/tcp6 2>/dev/null
 }
-count_clients() {
-	total=0
-	for p in $COUNT_PORTS; do
-		n=$(awk -v p="$p" 'NR>1 && $4=="01" { split($2,a,":"); if (a[2]==p) c++ } END { print c+0 }' /proc/net/tcp /proc/net/tcp6 2>/dev/null)
-		total=$((total + n))
+
+# Long-lived connections on WEB_PORTS: an MJPEG stream or a clip download
+# stays open, while a page's requests ride short keep-alive connections
+# (uhttpd closes them after 10 s idle). A connection counts once it has been
+# seen on 4 checks in a row (~15 s). State: "<local> <remote> <count>".
+long_web() {
+	awk -v ports="$WEB_HEX" -v state="$RUN/web.conns" '
+		BEGIN {
+			n = split(ports, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1
+			while ((getline line < state) > 0) { split(line, f, " "); old[f[1] " " f[2]] = f[3] }
+		}
+		FNR > 1 && $4 == "01" {
+			split($2, l, ":"); if (!(l[2] in want)) next
+			k = $2 " " $3; cnt[k] = old[k] + 1
+		}
+		END {
+			printf "" > state
+			for (k in cnt) { print k, cnt[k] > state; if (cnt[k] >= 4) c++ }
+			print c + 0
+		}' /proc/net/tcp /proc/net/tcp6 2>/dev/null
+}
+
+# Web UI in use: WEB_MIN_HITS or more CGI requests in the last WEB_WINDOW
+# seconds (auth.sh logs one uptime stamp per request). A visible page polls
+# every few seconds; a background tab is throttled to about one a minute.
+web_burst() {
+	[ -s "$RUN/web.log" ] || return 1
+	tail -n 50 "$RUN/web.log" > "$RUN/web.tmp" 2>/dev/null && mv -f "$RUN/web.tmp" "$RUN/web.log"
+	h=$(awk -v t=$(( $1 - WEB_WINDOW )) '$1 >= t { c++ } END { print c + 0 }' "$RUN/web.log")
+	[ "$h" -ge "$WEB_MIN_HITS" ]
+}
+
+# Stream viewers the TCP check cannot see: WebRTC (rwd, media over UDP) and
+# RTSP over UDP (rsd). raptorctl reports {"clients":N,...}.
+viewers() {
+	t=0
+	for d in rwd rsd; do
+		c=$(raptorctl "$d" status 2>/dev/null | sed -n 's/.*"clients":\([0-9][0-9]*\).*/\1/p')
+		t=$((t + ${c:-0}))
 	done
-	echo "$total"
+	echo "$t"
 }
 
-if [ "${ENABLED:-0}" != "1" ]; then
-	log "disabled by pwrman.conf"
-	exit 0
-fi
+# Work that must finish before power is cut. It does not restart the idle
+# timer; it only delays the sleep.
+busy() {
+	[ -d /run/clockfix.lock ] && { BUSY="clockfix running"; return 0; }
+	[ -d /run/clock.lock ] && { BUSY="clock-service running"; return 0; }
+	[ "$(cat /run/zrt-storage.state 2>/dev/null)" = staging ] && { BUSY="storage staging"; return 0; }
+	pidof sysupgrade >/dev/null 2>&1 && { BUSY="sysupgrade"; return 0; }
+	return 1
+}
 
-case "${PROFILE:-pir}" in
-	pir|pir_cloud|pir_local) ;;
-	*)
-		log "invalid PROFILE=${PROFILE}"
-		exit 1
-		;;
-esac
-
-[ -x "$MCU" ] || { log "mcu_test missing"; exit 1; }
-[ -x "$SLEEP" ] || { log "pwrman-sleep missing"; exit 1; }
-
-if ! mkdir "$LOCK" 2>/dev/null; then
-	log "already running"
-	exit 0
-fi
-trap cleanup EXIT
-trap 'exit 0' INT TERM
-echo $$ > "$PIDFILE"
-
-start=$(now)
-last=$start
-log "start profile=${PROFILE:-pir} min_awake=$MIN_AWAKE idle_timeout=$IDLE_TIMEOUT"
-
-if ! "$MCU" --pir_enable >/dev/null 2>&1; then
-	log "PIR enable failed; refusing automatic poweroff"
-	exit 1
-fi
-PIR_POLL=0
-if "$MCU" --dpir_get_status >/dev/null 2>&1; then PIR_POLL=1; fi
-log "PIR enabled (poll=$PIR_POLL)"
-
+# MIN_AWAKE counts from boot (uptime); the idle timer from now.
+start=0
+last=$(up)
+why="boot"
+log "start: min_awake=${MIN_AWAKE}s idle=${IDLE_TIMEOUT}s ports=[$ACTIVE_PORTS] web=[$WEB_PORTS] burst=${WEB_MIN_HITS}/${WEB_WINDOW}s"
+n=0
 while :; do
-	cur=$(now)
-	if [ "$PIR_POLL" = "1" ]; then
-		pir=$("$MCU" --dpir_get_status 2>/dev/null | sed -n 's/.*dpir_status = \([0-9][0-9]*\).*/\1/p')
-		if [ "$pir" = "1" ]; then
-			"$MCU" --dpir_clr_interrupt >/dev/null 2>&1 || true
+	sleep "$POLL"
+	cur=$(up)
+	n=$((n + 1))
+
+	if pir_active; then
+		[ "$why" = pir ] || log "activity: PIR"
+		last=$cur
+		why=pir
+	fi
+	if [ -e "$RUN/hold" ] || [ -e /overlay/etc/pwrman.hold ]; then
+		[ "$why" = hold ] || log "activity: hold file"
+		last=$cur
+		why=hold
+	fi
+	# Sessions change slowly; check every 5th poll.
+	if [ $((n % 5)) -eq 0 ]; then
+		s=$(( $(sessions) + $(viewers) + $(long_web) ))
+		if web_burst "$cur"; then
+			[ "$why" = web ] || log "activity: web UI in use"
 			last=$cur
-			log "PIR activity"
+			why=web
+		fi
+		if [ "$s" -gt 0 ]; then
+			[ "$why" = session ] || log "activity: $s session(s)"
+			last=$cur
+			why=session
 		fi
 	fi
 
-	[ -f "$RUN/hold" ] && last=$cur
-
-	# Web UI activity: a burst of CGI requests means someone is really using
-	# the UI. A hidden browser tab gets throttled to ~1 request/2 min and must
-	# not keep the camera awake; the visible UI heartbeats every ~5 s.
-	if [ -s "$RUN/web.log" ]; then
-		web_hits=$(awk -v t="$(( $(date +%s) - ${WEB_WINDOW:-60} ))" '$1 >= t' "$RUN/web.log" | wc -l)
-		[ "$web_hits" -ge "${WEB_MIN_HITS:-3}" ] && last=$cur
+	[ $((cur - start)) -ge "$MIN_AWAKE" ] || continue
+	[ $((cur - last)) -ge "$IDLE_TIMEOUT" ] || continue
+	if busy; then
+		[ "$why" = "busy:$BUSY" ] || log "sleep delayed: $BUSY"
+		why="busy:$BUSY"
+		continue
 	fi
 
-	clients=$(count_clients)
-	[ "$clients" -gt 0 ] && last=$cur
-
-	awake=$((cur - start))
-	idle=$((cur - last))
-	if [ "$awake" -ge "${MIN_AWAKE:-60}" ] && [ "$idle" -ge "${IDLE_TIMEOUT:-120}" ]; then
-		log "sleeping: awake=${awake}s idle=${idle}s clients=$clients profile=${PROFILE:-pir}"
-		PROFILE="${PROFILE:-pir}" "$SLEEP"
-		rc=$?
-		log "sleep attempt returned rc=$rc"
-		if [ "$rc" -ne 0 ]; then
-			last=$(now)
-		else
-			sleep 5
-			last=$(now)
-		fi
-	fi
-
-	sleep "${CHECK_INTERVAL:-5}"
+	log "sleeping: awake $((cur - start))s, idle $((cur - last))s (last: $why)"
+	"$SLEEP"
+	rc=$?
+	# pwrman-sleep only returns if the sleep was refused or failed.
+	log "sleep did not happen (rc=$rc); staying awake"
+	last=$(up)
+	why="sleep-rc$rc"
 done

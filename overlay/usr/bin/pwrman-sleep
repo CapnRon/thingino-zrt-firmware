@@ -1,82 +1,127 @@
 #!/bin/sh
-# pwrman-sleep -- quiesce recording/storage, then ask MCU to cut SoC power.
+# pwrman-sleep -- close the recording, then have the MCU cut SoC power.
+#
+# Bench-proven sequence (2026-12-23): stop the S31raptor watcher and rmr only
+# (rvd keeps running until power is cut), sync, remount the card read-only,
+# arm the PIR, master_poweroff. The clip cut at sleep decodes completely and
+# the card mounts clean on the PIR wake. Stopping the whole stack and
+# unmounting the card before master_poweroff hung the SoC on 2026-12-10.
+#
+# Returns only if the sleep was refused (rc 2: motion) or failed (rc 1); the
+# recorder and the card are then restored.
 
-CONF=/etc/pwrman.conf
-[ -r "$CONF" ] && . "$CONF"
-MCU=${MCU:-$(command -v mcu_test 2>/dev/null || echo /usr/bin/mcu_test)}
+MCU=/usr/bin/mcu_test
+MNT=/mnt/mmcblk0p1
+RUNDIR=/var/run/rss
+NOREC=/run/zrt-storage-degraded
+F00PID=/run/f00storage.pid
 LOG=/var/log/pwrman.log
-SD=/mnt/mmcblk0p1
-PROFILE=${PROFILE:-pir}
+SDLOG=$MNT/pwrman.log
 
 log() {
-	mkdir -p /var/log
-	printf '%s %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*" >> "$LOG"
+	line="$(date -u '+%F %T') up=$(cut -d' ' -f1 /proc/uptime) $*"
+	echo "$line" >> "$LOG"
+	logger -t pwrman-sleep "$*"
+	# Keep a history on the card while it is writable (RAM logs die with the SoC).
+	if grep -q " $MNT .*rw," /proc/mounts 2>/dev/null; then
+		echo "$line" >> "$SDLOG" 2>/dev/null
+		[ "$(stat -c %s "$SDLOG" 2>/dev/null || echo 0)" -gt 262144 ] &&
+			mv -f "$SDLOG" "$SDLOG.1" 2>/dev/null
+	fi
 }
-is_mounted() {
-	grep -q " $SD " /proc/mounts
+pir_active() {
+	[ "$(/usr/bin/mcu-cmd pir 2>/dev/null)" = 1 ]
+}
+card_mounted() { grep -q " $MNT " /proc/mounts; }
+
+had_norec=0; [ -e "$NOREC" ] && had_norec=1
+sup_stopped=0
+remounted=0
+
+# Undo everything after a refused or failed sleep.
+restore() {
+	if [ "$remounted" = 1 ]; then
+		mount -o remount,rw "$MNT" 2>/dev/null || log "restore: remount rw FAILED"
+	fi
+	[ "$had_norec" = 1 ] || rm -f "$NOREC"
+	# S31raptor start skips daemons that run and restarts rmr + the watcher.
+	/etc/init.d/S31raptor start >/dev/null 2>&1
+	if [ "$sup_stopped" = 1 ]; then
+		/etc/init.d/F00storage start >/dev/null 2>&1 &
+	fi
+	log "restore: recorder and storage restarted"
 }
 
-log "sleep requested profile=$PROFILE"
-
-case "$PROFILE" in
-	pir|pir_cloud|pir_local) ;;
-	*) log "invalid PROFILE=$PROFILE"; exit 1 ;;
-esac
+log "sleep requested (card: $(card_mounted && echo mounted || echo none), recording: $([ "$had_norec" = 1 ] && echo off || echo on))"
 
 if ! "$MCU" --pir_enable >/dev/null 2>&1; then
-	log "sleep aborted: PIR enable failed"
+	log "refused: PIR enable failed (would never wake)"
 	exit 1
 fi
-log "PIR verified enabled"
-
-case "$PROFILE" in
-	pir_cloud) log "network wake: vendor AJCloud P2P (no local arm)" ;;
-	pir_local) log "network wake: local MCU dashboard listener" ;;
-	*) log "network wake: disabled (PIR only)" ;;
-esac
-
-if is_mounted; then
-	if [ "${WAIT_SEGMENT_END:-1}" = "1" ] && pidof rmr >/dev/null 2>&1; then
-		current=$(find "$SD/raptor" -type f -name '*.mp4' -exec stat -c '%Y %n' {} + 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
-		if [ -n "$current" ]; then
-			log "waiting for segment boundary: $current"
-			deadline=$(( $(date +%s) + 120 ))
-			while [ "$(date +%s)" -lt "$deadline" ]; do
-				newest=$(find "$SD/raptor" -type f -name '*.mp4' -exec stat -c '%Y %n' {} + 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)
-				if [ -n "$newest" ] && [ "$newest" != "$current" ]; then
-					log "segment boundary reached"
-					break
-				fi
-				sleep 1
-			done
-			if [ "$(date +%s)" -ge "$deadline" ]; then
-				log "segment boundary not reached; aborting sleep"
-				exit 1
-			fi
-		fi
-	fi
-	log "stopping recorder"
-	if ! /etc/init.d/S31raptor stop >>"$LOG" 2>&1; then
-		log "recorder did not stop; aborting sleep"
-		exit 1
-	fi
-	if pidof rmr >/dev/null 2>&1; then
-		log "recorder still running; aborting sleep"
-		exit 1
-	fi
-	sync
-	if ! umount "$SD"; then
-		log "SD unmount failed; aborting sleep"
-		exit 1
-	fi
-	log "SD unmounted"
-else
-	log "SD not mounted; skipping recorder stop"
+if pir_active; then
+	log "refused: PIR motion right now"
+	exit 2
 fi
 
+# The storage supervisor would see the read-only card as a failure.
+if [ -f "$F00PID" ] && kill "$(cat "$F00PID")" 2>/dev/null; then
+	rm -f "$F00PID"
+	sup_stopped=1
+fi
+# NOREC keeps the S31raptor watcher from reviving rmr; then stop the watcher.
+: > "$NOREC"
+start-stop-daemon -K -q -p "$RUNDIR/watch.pid" 2>/dev/null
+rm -f "$RUNDIR/watch.pid"
+
+pid=$(pidof rmr)
+if [ -n "$pid" ]; then
+	kill $pid 2>/dev/null
+	i=0
+	while [ $i -lt 100 ] && kill -0 $pid 2>/dev/null; do
+		usleep 100000
+		i=$((i + 1))
+	done
+	if kill -0 $pid 2>/dev/null; then
+		kill -9 $pid 2>/dev/null
+		log "rmr did not stop in 10 s; killed"
+	else
+		log "rmr stopped in $((i * 100)) ms"
+	fi
+fi
+
+# Save the clock for the next cold boot (forward only, real dates only).
+now=$(date +%s)
+old=$(cat /overlay/etc/clock/last 2>/dev/null)
+case "$old" in ''|*[!0-9]*) old=0 ;; esac
+if [ "$now" -gt 1500000000 ] && [ "$now" -gt "$old" ]; then
+	mkdir -p /overlay/etc/clock
+	echo "$now" > /overlay/etc/clock/last.tmp && mv -f /overlay/etc/clock/last.tmp /overlay/etc/clock/last
+fi
+
+if card_mounted; then
+	log "card: sync + remount read-only"
+	sync
+	if mount -o remount,ro "$MNT"; then
+		remounted=1
+	else
+		log "remount read-only failed; aborting"
+		restore
+		exit 1
+	fi
+fi
 sync
-log "calling master_poweroff"
-"$MCU" --master_poweroff
+
+if pir_active; then
+	log "refused: PIR motion while closing"
+	restore
+	exit 2
+fi
+
+echo "pwrman-sleep: master_poweroff" > /dev/kmsg
+"$MCU" --master_poweroff >/dev/null 2>&1
 rc=$?
-log "master_poweroff returned rc=$rc"
-exit "$rc"
+# Power is normally gone by now. Give the MCU a moment before calling it failed.
+sleep 15
+log "master_poweroff did not cut power (rc=$rc)"
+restore
+exit 1

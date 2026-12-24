@@ -6,6 +6,12 @@
 
 . /var/www/x/session.sh
 
+# Power manager: note every web UI request (uptime seconds, builtins only) so
+# pwrman can tell a page in use (a burst of requests) from a forgotten tab.
+if [ -d /run/pwrman ] && read -r _pm_up _pm_rest < /proc/uptime 2>/dev/null; then
+	echo "${_pm_up%.*}" >> /run/pwrman/web.log 2>/dev/null
+fi
+
 API_KEY_FILE="/etc/thingino-api.key"
 THINGINO_CONFIG="/etc/thingino.json"
 

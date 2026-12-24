@@ -1,0 +1,56 @@
+#!/bin/sh
+# S98wakeprov -- point the MCU network-wake keepalive at the wake server.
+#
+# The ATBM6461 MCU stays powered while the SoC sleeps and keeps a TCP
+# keepalive to a server; a wake frame on that socket powers the SoC on. RTOS
+# command 0x3f sets that server (open mcu-cmd, no vendor library). The MCU
+# loses the setting on a full power cut, so it is sent on every boot, in the
+# background so it never delays boot or recording.
+#
+# Server: WAKE_SERVER / WAKE_PORT in /etc/pwrman.conf.
+# Identity (per camera, never in the image): /overlay/etc/zrt/identity, else
+# /mnt/mmcblk0p1/zrt/identity (survives a reflash), with DID=, MODE=, CODE=.
+
+CONF=/etc/pwrman.conf
+LOG=/var/log/wakeprov.log
+
+start() {
+	[ -x /usr/bin/mcu-cmd ] || return 0
+	[ -r "$CONF" ] && . "$CONF"
+	[ -n "$WAKE_SERVER" ] || return 0
+	(
+		# The card may mount a little later than this script runs.
+		sleep 5
+		ID=/overlay/etc/zrt/identity
+		[ -r "$ID" ] || ID=/mnt/mmcblk0p1/zrt/identity
+		if [ ! -r "$ID" ]; then
+			echo "$(date -u '+%F %T') no identity file; network wake not set" >> "$LOG"
+			exit 0
+		fi
+		DID= MODE= CODE=
+		. "$ID"
+		if [ -z "$DID" ]; then
+			echo "$(date -u '+%F %T') identity has no DID; network wake not set" >> "$LOG"
+			exit 0
+		fi
+		i=0
+		while [ $i -lt 6 ]; do
+			if ZRT_DEVICE_ID="$DID" ZRT_DEVICE_MODE="${MODE:-NAV}" ZRT_VENDOR_CODE="${CODE:-WVC}" \
+				/usr/bin/mcu-cmd keepalive "$WAKE_SERVER" "${WAKE_PORT:-12911}" >> "$LOG" 2>&1; then
+				logger -t wakeprov "network wake -> $WAKE_SERVER:${WAKE_PORT:-12911}"
+				exit 0
+			fi
+			i=$((i + 1))
+			sleep 5
+		done
+		logger -t wakeprov "setting the MCU keepalive FAILED"
+	) &
+}
+
+case "$1" in
+	start) start ;;
+	stop) true ;;
+	restart) start ;;
+	*) echo "Usage: $0 {start|stop|restart}" >&2; exit 1 ;;
+esac
+exit 0
