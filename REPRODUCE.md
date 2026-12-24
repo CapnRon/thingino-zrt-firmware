@@ -1,62 +1,172 @@
-# Reproducible build: ZRT open fast-start image
+# Reproducible build: ZRT open fast-start image (Wansview A1 / T23ZN)
 
-This branch (`zrt-faststart`) builds the Wansview A1 / T23ZN open-stack image
-used for the open fast-start work: gtx U-Boot + open-tx-isp/openimp +
-Thingino Buildroot/Raptor.
+This branch (`zrt-handoff-replay`) builds the open-stack fast-start firmware
+for the Wansview A1 (Ingenic T23ZN, OS02G10 sensor, ATBM6461 Wi-Fi/MCU). The
+stack is Thingino Buildroot, the open U-Boot SPL, Lu-Fi/open-tx-isp, Lu-Fi/openimp
+and gtxaspec/raptor, plus the ZRT patches and packages kept in this repository.
 
-## Build
+Reference state: tag `zrt-state-2026-12-24-pwrman-wake` (commit `6a07c2cef`).
+This is the firmware the reference camera runs ("pm-test2"; the image built
+on the dev host had md5 `1a556486…`).
 
-```
-CAMERA=wansview_a1_t23zn_zrt make fast
-```
-
-Output: `output/zrt/wansview_a1_t23zn_zrt-3.10.14-uclibc/images/thingino-wansview_a1_t23zn_zrt.bin`
-(16,777,216 bytes; current md5 `ca620ae6486b5eccdb9c3612a71533dd`).
-
-Flash (T23 USB bootrom / DFU):
+## 1. Get the sources
 
 ```
-thingino-dfu-2.1.1 --firmware-dir <dfu-fw> --erase -w IMG --verify
-```
-with the relay in the documented DFU strap state.
-
-## What makes the image
-
-- **Layout (aligned, 64/128 KiB friendly):** boot 512K, tag 384K, kernel
-  2560K @ 0xE0000, rootfs 1280K @ 0x360000, system 6016K @ 0x4A0000,
-  data 5632K @ 0xA80000. `scripts/zrt/make_zrt_tag.sh` and
-  `scripts/zrt/assemble_zrt_image.sh` produce the tag/image.
-- **Boot:** `package/thingino-zrt-data/files/zrt-spl.bin` is the open
-  `u-boot-with-tpl-lzma.bin` (346,516 B, md5
-  `50263caa0e38df509ff754059002ae62`) from gtxaspec/u-boot `790349c` plus the
-  T23 quad-read fix (0x6B / dummy 8 / mode 5) and the SPL flash reset
-  (0x66/0x99) + all-FF guard. The tag base is the stock V1 A1 tag
-  (`09c308a1`, md5 `b1fe1ce1b5232e60a645f47680680769`); the generator
-  rewrites CMDL/BTIF/ENV for the aligned layout.
-- **ISP/IMP:** `package/open-tx-isp` pins `Lu-Fi/open-tx-isp`
-  `bd4de115aba8f0198fe1a43726c6d30d23b10b3e` and applies
-  `0001-t23-faststart-prime.patch` (fast-start, whole-NV12 channel-0 prime,
-  rmem retry, first-DQBUF status).
-- **Kernel:** Thingino `thingino-linux` `cb36bc5`, T23 fragment
-  (`0214-zrt-sfc-module-build.patch`, `0215-vb2-kconfig-prompts.patch`).
-  tx-isp + sensor + IQ are staged in the initramfs and bound before the
-  system squashfs mount; the fast-start primes channel 0 at
-  `rmem base + ALIGN(ncu) = 0x2a76000` with `nrvbs=2`.
-- **No local overrides are required.** The package/patch and checked-in
-  boot/tag blobs are the complete build inputs.
-
-## Expected fast-start (second boot)
-
-```
-0.182 fast-start begin
-0.378 sensor init ret=0
-0.538 ISP stream + channel-0 prime (n=2)
-1.038 done=2 total=2 unmatched=0
-~1.7  first app DQBUF at 0x2a76000
-~2.2  rmr RAM running
+git clone --recurse-submodules -b zrt-handoff-replay \
+    https://github.com/CapnRon/thingino-zrt-firmware.git
+cd thingino-zrt-firmware
+git checkout zrt-state-2026-12-24-pwrman-wake   # optional: the exact reference state
+git submodule update --init                       # buildroot @ 91ec4879
 ```
 
-Stock A1 reference: fast_start 0.0678 s, first frame 0.162 s, codec 0.330 s;
-that uses the vendor RISC-V fast firmware. The fully open path here is
-~0.5 s to the kernel ring; reaching ~0.3 s needs the RISC-V firmware path or
-a built-in sensor/ISP port.
+Host prerequisites are the normal Thingino ones (see `README.md` /
+`docs/`). Buildroot builds its own cross toolchain (GCC 16.2.0, uClibc).
+
+## 2. Build the firmware image
+
+```
+make pack CAMERA=wansview_a1_t23zn_zrt \
+    KERNEL_HASH=cb36bc519d40a1d513605859d0eaa23d492a7595
+```
+
+**Pass `KERNEL_HASH`.** `kernels/ingenic.mk` picks the kernel from
+`gtxaspec/thingino-linux` branch `ingenic-t31`, and `thingino.mk` uses the
+branch's *current* head unless you set `KERNEL_HASH`. The reference image used
+`cb36bc519d40` (2026-11-22), and the branch has moved on since then.
+
+Output:
+`output/<git-branch>/wansview_a1_t23zn_zrt-3.10.14-uclibc/images/thingino-wansview_a1_t23zn_zrt.bin`
+(16,777,216 bytes). `<git-branch>` is the branch name you have checked out
+(`GIT_BRANCH` in the Makefile). On a detached checkout, pass
+`GIT_BRANCH=zrt-handoff-replay` so the output path stays predictable.
+
+Builds are not bit-identical because of embedded timestamps. To check a
+rebuild, compare its contents (kernel config, module list, `/usr/bin` and
+overlay files), not the md5 of the whole image.
+
+### Build traps
+
+- **Rebuilding after a change:** `make pack` skips the image if it is up to
+  date. To force reassembly, delete `images/{rootfs.cpio,rootfs.jzlzma,system.squashfs,*.bin}`
+  in the output directory.
+- **Stale per-package copies:** Buildroot's `per-package/<pkg>` directories
+  keep copies of each dependency's files and can override a fresh rebuild
+  (seen with rmr, rvd, libimp and `tx-isp-t23.ko`). After changing
+  open-tx-isp, openimp or raptor, delete `build/<pkg>*` **and**
+  `per-package/<pkg>` for that package and for every package that carries its
+  copies (open-tx-isp, ingenic-sdk, openimp, thingino-raptor, zrt-preroll).
+  Then check the files that land in `target/` with `strings` or `md5sum`.
+
+## 3. Build inputs
+
+All outside sources are pinned to public commits:
+
+| Component | Source | Pin | Local patches |
+|---|---|---|---|
+| Buildroot | `themactep/buildroot` (submodule) | `91ec4879` | — |
+| Linux 3.10.14 | `gtxaspec/thingino-linux` `ingenic-t31` | `cb36bc51` (pass `KERNEL_HASH`) | `package/all-patches/linux/3.10.14/` (incl. 0210 ZRT fast ISP, 0214/0215) |
+| ISP driver | `Lu-Fi/open-tx-isp` | `ccc96be9` | `package/open-tx-isp/0002…0020` (19) |
+| IMP library | `Lu-Fi/openimp` | `3bc32a10` | `package/openimp/0001…0007` |
+| Streamer | `gtxaspec/raptor` | `eea0972f` | `package/thingino-raptor/*.patch` (8) |
+| Ingenic SDK | `thingino/ingenic-sdk` | `9fcbf404` | — |
+| Boot loader | `CapnRon/u-boot-zrt` `zrt-spl-sensor` | `1631ff6c` | prebuilt blob, see §4 |
+
+In-tree ZRT packages: `zrt-preroll` (pre-roll encoder, `mcu-cmd`),
+`zrt-seed`, `zrt-rvfw`, `thingino-zrt-spl`, `thingino-zrt-tag` and
+`thingino-zrt-data`. Board files are in `overlay/` and `scripts/zrt/`; the
+camera config is `configs/cameras/wansview_a1_t23zn_zrt/`.
+
+Checked-in binary inputs (`package/thingino-zrt-data/files/`):
+
+| File | md5 | What it is |
+|---|---|---|
+| `zrt-spl.bin` | `0348353aa53d08c718a0332824190e26` (363,285 B) | open U-Boot TPL+SPL, built from u-boot-zrt `1631ff6c` (§4) |
+| `zrt-tag-base.bin` | `b1fe1ce1…` | stock V1 A1 tag; `make_zrt_tag.sh` rewrites CMDL/BTIF/ENV for the layout below |
+| `zrt-base-16m.bin` | `9a149caa…` | 16 MiB base image the assembler starts from |
+| `atbm6461_wifi_sdio.ko` | `f7a55b6c…` | stock ATBM6461 SDIO Wi-Fi driver (no source available) |
+
+No `local.mk` or `*_OVERRIDE_SRCDIR` is used. `overrides/` is empty.
+
+## 4. Rebuild the boot loader (optional)
+
+`zrt-spl.bin` is checked in, so a normal build does not need this step. To
+rebuild it from source:
+
+```
+git clone -b zrt-spl-sensor https://github.com/CapnRon/u-boot-zrt.git
+cd u-boot-zrt
+cp zrt-a1.config .config
+make CROSS_COMPILE=<firmware-output>/host/bin/mipsel-linux- -j$(nproc)
+md5sum u-boot-with-tpl-lzma.bin   # expect 0348353aa53d08c718a0332824190e26
+cp u-boot-with-tpl-lzma.bin <firmware>/package/thingino-zrt-data/files/zrt-spl.bin
+```
+
+`<firmware-output>` is the step-2 output directory, so the SPL is built with
+the same Buildroot GCC 16.2.0. With that compiler the output matches the
+checked-in blob byte for byte. In the u-boot-zrt repo, tag
+`zrt-state-2026-12-22-adopt1` (`1c982803`) is the SPL that starts the sensor
+without the RISC-V firmware. `1631ff6c` adds the exposure-seed `zrt_seed=`
+bootarg on top of it.
+
+## 5. Flash layout
+
+| Slot | Offset | Size | Contents |
+|---|---|---|---|
+| boot | 0x000000 | 512 KiB | open U-Boot TPL+SPL |
+| tag | 0x080000 | 384 KiB | ZRT tag |
+| kernel | 0x0E0000 | 2560 KiB | uImage (jzlzma) |
+| rootfs | 0x360000 | 1280 KiB | initramfs (jzlzma): tx-isp, sensor, IQ |
+| system | 0x4A0000 | 6016 KiB | squashfs |
+| data | 0xA80000 | 5632 KiB | jffs2, left blank (0xFF) by the image |
+
+`scripts/zrt/assemble_zrt_image.sh` places the slots.
+
+## 6. Flash
+
+The image is flashed whole over the T23 USB boot ROM (DFU) with
+`thingino-dfu`:
+
+```
+thingino-dfu -w thingino-wansview_a1_t23zn_zrt.bin --verify
+```
+
+The SoC has to be strapped into USB boot first. On the reference bench this is
+done with a USB relay board, so those steps are specific to that bench.
+Notes:
+
+- The first `thingino-dfu` call right after strapping can report "Device not
+  found". Run it again once `a108:c309` shows in `lsusb`.
+- After flashing, the battery-backed MCU can keep the SoC off. Power-cycle the
+  camera.
+- **Do not time the first boot after a flash.** It is slower (fresh data
+  partition). Judge from the second boot onwards.
+
+## 7. Per-camera state (not in the repo, by design)
+
+- **Wi-Fi credentials:** `/etc/wpa_supplicant.conf` ships with an empty PSK.
+  Provision through the portal or AP (`atbm-provision`), or edit it on the
+  camera.
+- **First console login** on a fresh data partition is `root`/`root`
+  (set a password).
+- **`overlay/etc/pwrman.conf`:** `WAKE_SERVER` is the reference LAN's
+  address. Change it to your own.
+
+## 8. MCU firmware (ATBM6461), separate from this image
+
+This image runs on the **stock** ATBM6461 MCU firmware (1.0.6u7). PIR wake
+and the stock cloud/dashboard network wake work with it.
+
+The serverless LAN wake (`S98wakeprov` / `mcu-cmd` sending `AT+NET_WAKE`, a
+token on TCP 55555) also needs a patched MCU CODE2 image. That image is **not**
+part of this repository or its build, so a camera built from this repository
+alone has no serverless LAN wake. The image is flashed to the MCU over its
+UART with the `atbm6461-flasher` tool (branch `mcu-flash-wake-entry`).
+
+## Expected fast-start (second boot, PIR wake, stopwatch from PIR)
+
+| | Reference (`order-test1` → `pm-test2`) |
+|---|---|
+| first ch0 frame (kernel time) | ~0.24 s |
+| first pre-roll frame in the clip | ~0.43 s |
+| first live frame | ~1.10 s |
+| pre-roll → live hole | ~0.14–0.20 s |
