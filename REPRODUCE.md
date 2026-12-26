@@ -56,15 +56,20 @@ Output:
 (`GIT_BRANCH` in the Makefile). On a detached checkout, pass
 `GIT_BRANCH=zrt-handoff-replay` so the output path stays predictable.
 
-Builds are not bit-identical because of embedded timestamps. To check a
-rebuild, compare its contents (kernel config, module list, `/usr/bin` and
-overlay files), not the md5 of the whole image.
+Builds are not bit-identical: `os-release` carries the build time, the root
+password hash in `/etc/shadow` gets a fresh random salt, and rewritten files
+get new mtimes. Even two `make pack` runs on the same tree give different
+md5s. To check a rebuild, compare its contents (kernel config, module list,
+`/usr/bin` and overlay files), not the md5 of the whole image.
 
 ### Build traps
 
-- **Rebuilding after a change:** `make pack` skips the image if it is up to
-  date. To force reassembly, delete `images/{rootfs.cpio,rootfs.jzlzma,system.squashfs,*.bin}`
-  in the output directory.
+- **Rebuilding after a change:** `make pack` always re-assembles the target
+  and rebuilds the initramfs, `system.squashfs` and the image (about 35 s),
+  so a rebuilt package is always picked up. Make cannot see package changes
+  in `target/`. Before 2026-12-26 it reused a stale `system.squashfs` after a
+  package-only change. To check a change landed, run `unsquashfs` on
+  `images/system.squashfs` and compare the file you changed.
 - **Stale per-package copies:** Buildroot's `per-package/<pkg>` directories
   keep copies of each dependency's files and can override a fresh rebuild
   (seen with rmr, rvd, libimp and `tx-isp-t23.ko`). After changing

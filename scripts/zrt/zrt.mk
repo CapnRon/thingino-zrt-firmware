@@ -33,11 +33,17 @@ define ZRT_INSTALL_ATBM
 		echo "zrt: installed ATBM driver -> $$(md5sum $(OUTPUT_DIR)/target/usr/lib/modules/$$KVER/extra/atbm6461_wifi_sdio.ko | cut -c1-8)"; fi
 endef
 
-# Overlay files are copied in by target-finalize, so an overlay-only change has
-# to rebuild rootfs.cpio (and with it system.squashfs) on 'make pack'.
+# rootfs.cpio and system.squashfs are built from the assembled target, which
+# changes whenever any package is rebuilt (web UI, mcu_test, drivers, IQ,
+# zrt-seed), not only when the overlay or init does. Make cannot see those
+# changes, so both are rebuilt on every 'make pack' (FORCE) rather than
+# silently reusing a stale copy.
 ZRT_OVERLAY_FILES := $(shell find $(BR2_EXTERNAL)/overlay -type f 2>/dev/null)
 
-$(ZRT_IMAGES)/rootfs.cpio: $(ZRT_INIT) $(ZRT_OVERLAY_FILES)
+.PHONY: FORCE
+FORCE:
+
+$(ZRT_IMAGES)/rootfs.cpio: $(ZRT_INIT) $(ZRT_OVERLAY_FILES) FORCE
 	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) target-finalize)
 	find $(OUTPUT_DIR)/target -name '*make\[2\]*' -exec rm -rf {} + 2>/dev/null || true
 	$(ZRT_INSTALL_ATBM)
