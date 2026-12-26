@@ -1138,6 +1138,7 @@ function startHeartbeatSse() {
   heartbeatSource.onmessage = (event) => {
     try {
       currentReconnectDelay = HeartBeatReconnectDelay;
+      noteHeartbeatOk();
       updateHeartbeatUi(JSON.parse(event.data));
     } catch (error) {
       console.error("Heartbeat SSE payload error", error);
@@ -1147,6 +1148,7 @@ function startHeartbeatSse() {
     console.error("Heartbeat SSE error", error);
     heartbeatSource.close();
     heartbeatSource = null;
+    noteHeartbeatFailure();
     console.log(`Reconnecting in ${currentReconnectDelay / 1000}s`);
     setTimeout(heartbeat, currentReconnectDelay); // Use heartbeat() instead of startHeartbeatSse()
     // Double the delay for next failure, capped at max
@@ -1204,10 +1206,102 @@ function cleanupHeartbeatResources() {
 window.addEventListener("beforeunload", cleanupHeartbeatResources);
 window.addEventListener("pagehide", cleanupHeartbeatResources);
 
+// ZRT: battery sleep. pwrman powers the SoC off when idle; only the MCU
+// stays up and wakes it on an HTTP GET to port 55555 (patched MCU firmware),
+// then redirects back to the web UI. A tab left open across a sleep cannot
+// reach the camera, and an https page cannot fetch that plain-http URL (mixed
+// content), so offer a top-level navigation to it instead.
+const WakePort = 55555;
+const AsleepProbeTimeout = 5 * 1000;
+const AsleepRecheckDelay = 15 * 1000;
+let heartbeatFailures = 0;
+let asleepProbeInFlight = false;
+let asleepRecheckTimer = null;
+
+function wakeUrl() {
+  return `http://${location.hostname}:${WakePort}/`;
+}
+
+function hideAsleepBanner() {
+  const banner = document.getElementById("camera-asleep-banner");
+  if (banner) banner.remove();
+  if (asleepRecheckTimer) {
+    clearTimeout(asleepRecheckTimer);
+    asleepRecheckTimer = null;
+  }
+}
+
+function showAsleepBanner() {
+  if (!document.getElementById("camera-asleep-banner")) {
+    const banner = document.createElement("div");
+    banner.id = "camera-asleep-banner";
+    banner.className =
+      "alert alert-warning d-flex align-items-center gap-2 shadow m-0 rounded-0";
+    banner.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:2000";
+    banner.setAttribute("role", "alert");
+    banner.innerHTML =
+      '<i class="bi bi-moon-stars-fill"></i>' +
+      '<div class="flex-grow-1">The camera is asleep or unreachable.</div>' +
+      '<a class="btn btn-sm btn-warning" id="camera-wake-btn">Wake camera</a>';
+    banner.querySelector("#camera-wake-btn").href = wakeUrl();
+    document.body.appendChild(banner);
+  }
+  // keep checking: a PIR wake brings the camera back on its own
+  if (asleepRecheckTimer) clearTimeout(asleepRecheckTimer);
+  asleepRecheckTimer = setTimeout(checkCameraAwake, AsleepRecheckDelay);
+}
+
+function cameraReachable() {
+  // Any HTTP answer (even 401) means the SoC is up.
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), AsleepProbeTimeout);
+  return fetch(`/?awake=${Date.now()}`, {
+    method: "HEAD",
+    cache: "no-store",
+    credentials: "same-origin",
+    signal: ctrl.signal,
+  })
+    .then(() => true)
+    .catch(() => false)
+    .finally(() => clearTimeout(timer));
+}
+
+async function checkCameraAwake() {
+  if (asleepProbeInFlight || document.hidden) return;
+  asleepProbeInFlight = true;
+  try {
+    if (await cameraReachable()) {
+      const wasAsleep = !!document.getElementById("camera-asleep-banner");
+      heartbeatFailures = 0;
+      hideAsleepBanner();
+      if (wasAsleep && passwordCheckComplete && !isDefaultPassword) {
+        currentReconnectDelay = HeartBeatReconnectDelay;
+        heartbeat();
+      }
+    } else {
+      showAsleepBanner();
+    }
+  } finally {
+    asleepProbeInFlight = false;
+  }
+}
+
+function noteHeartbeatFailure() {
+  heartbeatFailures += 1;
+  if (heartbeatFailures >= 2) checkCameraAwake();
+}
+
+function noteHeartbeatOk() {
+  heartbeatFailures = 0;
+  hideAsleepBanner();
+}
+
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     cleanupHeartbeatResources();
   } else {
+    // A tab coming back may have slept through a camera sleep
+    checkCameraAwake();
     // Only restart heartbeat if password check is complete and password is OK
     if (passwordCheckComplete && !isDefaultPassword) {
       heartbeat();
