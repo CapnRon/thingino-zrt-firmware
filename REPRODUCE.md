@@ -161,9 +161,17 @@ Notes:
 
 ## 7. Per-camera state (not in the repo, by design)
 
-- **Wi-Fi credentials:** `/etc/wpa_supplicant.conf` ships with an empty PSK.
-  Provision through the portal or AP (`atbm-provision`), or edit it on the
-  camera.
+- **Wi-Fi credentials:** every full flash starts unprovisioned. On the first
+  boot after a flash `S12wifireset` clears the network saved in the ATBM6461
+  MCU (`AT+FLASH_CONFIG_RESET` + MCU reboot, once per flash: its marker lives in
+  the re-seeded data overlay). The camera then comes up in provisioning mode
+  (`S45atbm-lease`), held awake for 15 min and back after any PIR wake:
+  - AP `THINGINO-xxxx` with the captive portal at http://172.16.0.1/
+    (ends in `atbm-provision`);
+  - BLE smart-config, advertised as `AltoBeam` (the MCU's own `ble_smart_cfg`,
+    `AT+BLE_SMT_START`); provision with `com.thingino.ble` or
+    `atbm6461-ble/src/ble_smartcfg.py`. A BLE join is detected and the SoC
+    reboots into client mode.
 - **First console login** on a fresh data partition is `root`/`root`
   (set a password).
 - **`overlay/etc/pwrman.conf`:** `WAKE_SERVER` is the reference LAN's

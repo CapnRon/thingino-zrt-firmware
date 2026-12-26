@@ -117,7 +117,26 @@ monitor() {
 	done
 }
 
+# Provisioning state, kept in the data overlay (re-seeded by every full flash):
+# S12wifireset clears the MCU's saved Wi-Fi on the first boot after a flash and
+# leaves wifi-reset.done; wifi-provisioned appears once the MCU joins a network.
+PROV_DONE=/etc/zrt/wifi-provisioned
+PROV_PENDING=0
+[ -e /etc/zrt/wifi-reset.done ] && [ ! -e "$PROV_DONE" ] && PROV_PENDING=1
+# Seconds the SoC is kept awake for provisioning before pwrman may sleep it
+# (a PIR wake brings provisioning back).
+PROV_AWAKE=900
+
+mark_provisioned() {
+	[ -e "$PROV_DONE" ] && return 0
+	mkdir -p /etc/zrt
+	touch "$PROV_DONE"
+	sync
+	wlog "provisioned: the MCU joined a network"
+}
+
 start_monitor() {
+	mark_provisioned
 	stop_udhcpc
 	ip -4 addr show dev $IFACE 2>/dev/null | grep -q "inet $1/" || {
 		wlog "address missing after stopping udhcpc, re-applying $1"
@@ -144,6 +163,11 @@ while [ "$i" -lt 90 ]; do
 		fi
 		if [ "$ST_MODE" = "AP" ] && [ "$i" -ge 3 ]; then
 			echo "ATBM: MCU reports AP mode, starting portal"
+			break
+		fi
+		# Wi-Fi was cleared after a flash: nothing to wait for
+		if [ "$PROV_PENDING" = 1 ] && [ "$i" -ge 8 ]; then
+			echo "ATBM: no saved Wi-Fi (cleared after flash), starting provisioning"
 			break
 		fi
 	else
@@ -187,3 +211,38 @@ echo "ATBM: provisioning AP $ssid"
 ip addr flush dev $IFACE 2>/dev/null
 ip addr add 172.16.0.1/24 dev $IFACE 2>/dev/null
 ip link set $IFACE up
+
+# Provisioning services: S60uhttpd serves the captive portal (/var/www-portal)
+# when /run/portal_mode exists; udhcpd/dnsd answer AP clients on 172.16.0.1.
+# The MCU's own BLE smart-config ("AltoBeam") runs alongside, so a phone can
+# provision over either. The portal ends in atbm-provision (reboots the MCU);
+# a BLE join is caught by the watcher below.
+touch /run/portal_mode
+sed -i "s/%dev%/$IFACE/g" /etc/udhcpd-portal.conf
+touch /run/udhcpd.leases
+start-stop-daemon -S -x /sbin/udhcpd -- -S -I 172.16.0.1 /etc/udhcpd-portal.conf
+start-stop-daemon -S -x /sbin/dnsd -- -i 172.16.0.1 -c /etc/dnsd-portal.conf -d
+ble=$(/usr/bin/atbm-at "AT+BLE_SMT_START" 2>&1)
+wlog "provisioning: AP $ssid on 172.16.0.1 + BLE smart-config ($ble)"
+mkdir -p /run/pwrman && touch /run/pwrman/hold
+
+(
+	t=0
+	while true; do
+		sleep 5
+		t=$((t + 5))
+		if read_status && [ "$ST_MODE" = "STA" ] && [ "$ST_CONN" = "1" ] && valid_ip "$ST_IP"; then
+			wlog "provisioning: MCU joined a network ($ST_IP), rebooting into client mode"
+			/usr/bin/atbm-at "AT+BLE_SMT_STOP" >/dev/null 2>&1
+			mark_provisioned
+			sync
+			reboot
+			exit 0
+		fi
+		if [ "$t" -eq "$PROV_AWAKE" ]; then
+			wlog "provisioning: still waiting after ${PROV_AWAKE}s; pwrman may sleep the SoC"
+			rm -f /run/pwrman/hold
+		fi
+	done
+) </dev/null >/dev/null 2>&1 &
+

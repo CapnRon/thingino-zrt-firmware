@@ -1,0 +1,47 @@
+#!/bin/sh
+# S12wifireset -- clear the Wi-Fi network saved in the ATBM6461 MCU on the first
+# boot after a full flash, so the camera comes up in provisioning mode (AP
+# portal THINGINO-xxxx + BLE smart-config "AltoBeam", started by S45atbm-lease).
+#
+# The marker lives in the data overlay, which every full (DFU) flash re-seeds,
+# so this runs once per flash. It runs after S11mcuflash: when S11 flashes the
+# MCU it reboots first, and the reset happens on the following boot.
+#
+# The reset is AT+FLASH_CONFIG_RESET followed by an MCU reboot (the reset only
+# takes effect after it); the MCU reboot also resets the SoC on this board.
+
+MARK=/etc/zrt/wifi-reset.done
+LOG=/etc/zrt/wifi-reset.log
+
+case "$1" in
+	start) ;;
+	*) exit 0 ;;
+esac
+
+[ -e "$MARK" ] && exit 0
+[ -x /usr/bin/atbm-at ] || exit 0
+mkdir -p /etc/zrt
+log() { echo "$(date -u '+%F %T') $*" >> "$LOG"; logger -t wifireset "$*"; }
+
+i=0
+while [ $i -lt 15 ]; do
+	mcu_test --version >/dev/null 2>&1 && break
+	i=$((i + 1))
+	sleep 1
+done
+
+log "first boot after flash: clearing the MCU's saved Wi-Fi"
+out=$(/usr/bin/atbm-at "AT+FLASH_CONFIG_RESET" 2>&1)
+log "$out"
+# atbm-at exits 0 whenever /dev/atbm_ioctl opens; the result is in its output
+if ! echo "$out" | grep -q ' ret=0 '; then
+	log "reset not delivered; will retry on the next boot"
+	exit 0
+fi
+touch "$MARK"
+rm -f /etc/zrt/wifi-provisioned
+sync
+log "rebooting the MCU (and SoC) into provisioning"
+/usr/bin/atbm-at "AT+REBOOT" >/dev/null 2>&1
+sleep 5
+reboot
