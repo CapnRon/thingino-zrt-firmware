@@ -205,44 +205,59 @@ fi
 mac=$(cat /sys/class/net/$IFACE/address 2>/dev/null)
 last_two=$(echo "$mac" | awk -F: '{print $(NF-1) $NF}')
 ssid="THINGINO-${last_two}"
-echo "ATBM: provisioning AP $ssid"
-/usr/bin/atbm-ap "$ssid"
-/usr/bin/atbm-at "AT+WIFI_AP_IP_TMP=IP 172.16.0.2 NETMASK 255.255.255.0 GW 172.16.0.2"
+
+# Provisioning: the AP portal and BLE smart-config run at the same time.
+#   AP  THINGINO-xxxx + captive portal on 172.16.0.1: the portal hands the
+#       credentials to atbm-provision.
+#   BLE advertised as "AltoBeam" (Thingino app). The stock MCU 1.0.6u7 parses
+#       the credentials but never applies them; the SoC reads them back with
+#       `mcu_test --ble_cfg` (spi_cmd 73) and hands them to atbm-provision.
+# atbm-provision joins, saves the config and reboots MCU + SoC; the camera
+# comes back as a client. The credentials only pass through a 0600 file in
+# /run and are never logged.
+touch /run/portal_mode
+sed -i "s/%dev%/$IFACE/g" /etc/udhcpd-portal.conf
 ip addr flush dev $IFACE 2>/dev/null
 ip addr add 172.16.0.1/24 dev $IFACE 2>/dev/null
 ip link set $IFACE up
-
-# Provisioning services: S60uhttpd serves the captive portal (/var/www-portal)
-# when /run/portal_mode exists; udhcpd/dnsd answer AP clients on 172.16.0.1.
-# The MCU's own BLE smart-config ("AltoBeam") runs alongside, so a phone can
-# provision over either. The portal ends in atbm-provision (reboots the MCU);
-# a BLE join is caught by the watcher below.
-touch /run/portal_mode
-sed -i "s/%dev%/$IFACE/g" /etc/udhcpd-portal.conf
-touch /run/udhcpd.leases
-start-stop-daemon -S -x /sbin/udhcpd -- -S -I 172.16.0.1 /etc/udhcpd-portal.conf
-start-stop-daemon -S -x /sbin/dnsd -- -i 172.16.0.1 -c /etc/dnsd-portal.conf -d
-ble=$(/usr/bin/atbm-at "AT+BLE_SMT_START" 2>&1)
-wlog "provisioning: AP $ssid on 172.16.0.1 + BLE smart-config ($ble)"
 mkdir -p /run/pwrman && touch /run/pwrman/hold
 
+/usr/bin/atbm-ap "$ssid" >/dev/null 2>&1
+/usr/bin/atbm-at "AT+WIFI_AP_IP_TMP=IP 172.16.0.2 NETMASK 255.255.255.0 GW 172.16.0.2" >/dev/null 2>&1
+start-stop-daemon -S -x /sbin/udhcpd -- -S -I 172.16.0.1 /etc/udhcpd-portal.conf
+start-stop-daemon -S -x /sbin/dnsd -- -i 172.16.0.1 -c /etc/dnsd-portal.conf -d
+r=$(/usr/bin/atbm-at "AT+BLE_SMT_START" 2>&1)
+wlog "provisioning: AP $ssid (portal http://172.16.0.1/) + BLE ($r)"
+
+BLE_CFG=/run/zrt-ble-cfg
 (
 	t=0
+	prev=""
 	while true; do
-		sleep 5
-		t=$((t + 5))
-		if read_status && [ "$ST_MODE" = "STA" ] && [ "$ST_CONN" = "1" ] && valid_ip "$ST_IP"; then
-			wlog "provisioning: MCU joined a network ($ST_IP), rebooting into client mode"
-			/usr/bin/atbm-at "AT+BLE_SMT_STOP" >/dev/null 2>&1
-			mark_provisioned
-			sync
-			reboot
-			exit 0
-		fi
-		if [ "$t" -eq "$PROV_AWAKE" ]; then
-			wlog "provisioning: still waiting after ${PROV_AWAKE}s; pwrman may sleep the SoC"
+		sleep 2
+		t=$((t + 2))
+		[ $t -eq $PROV_AWAKE ] && {
+			wlog "provisioning: still waiting after $PROV_AWAKE s; pwrman may sleep the SoC"
 			rm -f /run/pwrman/hold
-		fi
+		}
+		/usr/bin/mcu_test --ble_cfg "$BLE_CFG" >/dev/null 2>&1 || { prev=""; continue; }
+		# a send takes well under a second; act once two polls agree
+		cur=$(md5sum "$BLE_CFG" 2>/dev/null | cut -d' ' -f1)
+		[ "$cur" = "$prev" ] || { prev=$cur; continue; }
+		s=$(sed -n 1p "$BLE_CFG"); k=$(sed -n 2p "$BLE_CFG")
+		rm -f "$BLE_CFG"
+		wlog "provisioning: BLE credentials received for \"$s\", joining"
+		/usr/bin/atbm-at "AT+BLE_SMT_STOP" >/dev/null 2>&1
+		mkdir -p /run/pwrman && touch /run/pwrman/hold
+		# reboots on success
+		/usr/bin/atbm-provision "$s" "$k" >/dev/null 2>&1
+		k=""
+		# failed (wrong password, network out of range): the MCU keeps BLE
+		# busy until it restarts, so restart it and provisioning starts over
+		wlog "provisioning: join to \"$s\" failed, restarting the MCU"
+		/usr/bin/atbm-at "AT+REBOOT" >/dev/null 2>&1
+		sleep 5
+		reboot
+		exit 0
 	done
 ) </dev/null >/dev/null 2>&1 &
-

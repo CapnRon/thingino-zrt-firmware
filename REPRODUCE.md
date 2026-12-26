@@ -165,13 +165,19 @@ Notes:
   boot after a flash `S12wifireset` clears the network saved in the ATBM6461
   MCU (`AT+FLASH_CONFIG_RESET` + MCU reboot, once per flash: its marker lives in
   the re-seeded data overlay). The camera then comes up in provisioning mode
-  (`S45atbm-lease`), held awake for 15 min and back after any PIR wake:
-  - AP `THINGINO-xxxx` with the captive portal at http://172.16.0.1/
-    (ends in `atbm-provision`);
-  - BLE smart-config, advertised as `AltoBeam` (the MCU's own `ble_smart_cfg`,
-    `AT+BLE_SMT_START`); provision with `com.thingino.ble` or
-    `atbm6461-ble/src/ble_smartcfg.py`. A BLE join is detected and the SoC
-    reboots into client mode.
+  (`S45atbm-lease`), held awake for 15 min and back after any PIR wake. The
+  AP portal and BLE run **at the same time**:
+  - AP `THINGINO-xxxx` with the captive portal at http://172.16.0.1/;
+  - BLE smart-config, advertised as `AltoBeam` (`AT+BLE_SMT_START`); provision
+    with the Thingino app (`CapnRon/thingino-app`, branch
+    `atbm-ble-provision`). The stock MCU 1.0.6u7 parses the credentials but
+    never applies them, so the SoC reads them back with `mcu_test --ble_cfg`
+    (MCU spi_cmd 73, `spi_cmd_ble_rcv_data`).
+
+  Either route ends in `atbm-provision`, which joins, saves the config and
+  reboots the MCU and SoC into client mode. A failed BLE join restarts the MCU
+  and provisioning starts over. The credentials pass through a 0600 file in
+  `/run` and are never logged.
 - **First console login** on a fresh data partition is `root`/`root`
   (set a password).
 - **`overlay/etc/pwrman.conf`:** `WAKE_SERVER` is the reference LAN's

@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #define RTOS_TIMEOUT_SHORT_MS 3000
 #define RTOS_TIMEOUT_WIFI_MS  5000
@@ -22,6 +23,7 @@
 #define CMD_SET_BAT_INC_INTERVAL  69
 #define CMD_BLE_START             70
 #define CMD_BLE_STOP              71
+#define CMD_BLE_RCV_DATA          73
 #define CMD_SET_PIR_TYPE          81
 
 int rtos_cmd_init(void);
@@ -59,6 +61,7 @@ static void usage(const char *prog)
 	printf("  --wdt_disable\n");
 	printf("  --ble_start\n");
 	printf("  --ble_stop\n");
+	printf("  --ble_cfg [=<file>]          BLE smart-config result; file gets ssid\\npsk\n");
 	printf("  --get_battery_status\n");
 	printf("  --get_battery_voltage\n");
 	printf("  --get_bat_inc_interval\n");
@@ -160,6 +163,69 @@ static int wifi_connect(const char *arg)
 		return -1;
 	}
 
+	return 0;
+}
+
+/*
+ * BLE smart-config result (MCU 1.0.6u7 spi_cmd 73, spi_cmd_ble_rcv_data).
+ * After an app sends credentials over BLE, the MCU keeps them in RAM and
+ * returns them in a 0xcc-byte struct: +0x20 ssid, +0x44 password,
+ * +0x88 token, +0xac language, +0xbc region. The MCU never applies them by
+ * itself; the stock SoC app fetched them with this command.
+ *
+ * Prints the ssid and only the password length. With a file argument, writes
+ * "ssid\npassword\n" (mode 0600) and returns 0 only when an ssid is present.
+ */
+#define BLE_CFG_LEN 0xcc
+
+static void ble_field(char *dst, size_t dst_len, const unsigned char *src,
+		      size_t src_len)
+{
+	size_t n = strnlen((const char *)src, src_len);
+
+	if (n >= dst_len)
+		n = dst_len - 1;
+	memcpy(dst, src, n);
+	dst[n] = '\0';
+}
+
+static int ble_cfg(const char *file)
+{
+	unsigned char buf[512];
+	char ssid[34], password[65], language[17], region[17];
+	int out_len = 0;
+	FILE *f;
+
+	memset(buf, 0, sizeof(buf));
+	if (rtos_cmd_send(CMD_BLE_RCV_DATA, NULL, 0, buf, &out_len,
+			  RTOS_TIMEOUT_SHORT_MS) < 0 || out_len < BLE_CFG_LEN) {
+		printf("ble_cfg: no reply (len %d)\n", out_len);
+		return -1;
+	}
+
+	ble_field(ssid, sizeof(ssid), buf + 0x20, 33);
+	ble_field(password, sizeof(password), buf + 0x44, 64);
+	ble_field(language, sizeof(language), buf + 0xac, 16);
+	ble_field(region, sizeof(region), buf + 0xbc, 16);
+	printf("ssid[%s] password_len=%d language[%s] region[%s]\n", ssid,
+	       (int)strlen(password), language, region);
+
+	if (!file)
+		return 0;
+	if (!ssid[0])
+		return -1;
+
+	umask(077);
+	f = fopen(file, "w");
+	if (!f) {
+		perror(file);
+		return -1;
+	}
+	fprintf(f, "%s\n%s\n", ssid, password);
+	memset(password, 0, sizeof(password));
+	memset(buf, 0, sizeof(buf));
+	if (fclose(f) != 0)
+		return -1;
 	return 0;
 }
 
@@ -302,6 +368,11 @@ static int handle_option(int argc, char **argv, int *index)
 		return send_no_payload(CMD_BLE_START);
 	if (strcmp(name, "ble_stop") == 0)
 		return send_no_payload(CMD_BLE_STOP);
+	if (strcmp(name, "ble_cfg") == 0) {
+		if (take_arg(argc, argv, index, &value) < 0)
+			return ble_cfg(NULL);
+		return ble_cfg(value);
+	}
 	if (strcmp(name, "get_battery_status") == 0)
 		return get_battery_status();
 	if (strcmp(name, "get_battery_voltage") == 0)
