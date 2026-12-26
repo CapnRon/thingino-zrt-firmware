@@ -9,6 +9,8 @@
 #
 # The reset is AT+FLASH_CONFIG_RESET followed by an MCU reboot (the reset only
 # takes effect after it); the MCU reboot also resets the SoC on this board.
+# The SoC's saved network (wpa_supplicant.conf, lease cache) is cleared too,
+# so the reset also works when only the marker was removed, without a flash.
 
 MARK=/etc/zrt/wifi-reset.done
 LOG=/etc/zrt/wifi-reset.log
@@ -40,6 +42,12 @@ if ! echo "$out" | grep -q ' ret=0 '; then
 fi
 touch "$MARK"
 rm -f /etc/zrt/wifi-provisioned
+# The MCU is the real store, but the SoC keeps a copy: atbm-provision writes
+# the network to wpa_supplicant.conf, and S38 pushes it back into the MCU
+# (mcu_test --wifi_connect) on every boot. /overlay is the overlay's upper
+# layer: deleting the copies there brings back the image's empty config after
+# the reboot below (a plain rm on /etc would hide it behind a whiteout).
+rm -f /overlay/etc/wpa_supplicant.conf /overlay/etc/atbm_lease
 sync
 log "rebooting the MCU (and SoC) into provisioning"
 /usr/bin/atbm-at "AT+REBOOT" >/dev/null 2>&1
