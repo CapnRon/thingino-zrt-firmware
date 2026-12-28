@@ -1,0 +1,64 @@
+#!/bin/sh
+# zrt-osd-status -- battery, Wi-Fi signal and PIR motion on the video OSD.
+#
+# One rod element, "status" (bottom left): "WiFi %wifi%  BAT %batt%  PIR %pir%",
+# the layout of upstream's atbm6441 pir_daemon, fed from the A1's own sources:
+#   wifi  atbm-rssi           ATBM_RSSI ioctl on /dev/atbm_ioctl, every 6 s
+#   batt  atbm6461-battery    MCU RTOS cmd 26, every 60 s ("92%", "92%+" charging)
+#   pir   mcu-cmd pir         MCU RTOS cmd 89, every 2 s, shown for 5 s after motion
+# The element is added at runtime (rod has no config entry for it) and re-added every
+# 30 s so a rod restart cannot orphan it; re-adding an existing element is a no-op.
+# Values are sent only when they change.  Reads only: pwrman owns the PIR latch.
+
+ELEM=status
+TMPL='WiFi %wifi%  BAT %batt%  PIR %pir%'
+PIR_HOLD=5
+
+add_elem() {
+	raptorctl rod add-element "$ELEM" type=text "template=$TMPL" \
+		position=bottom_left max_chars=36 >/dev/null 2>&1
+}
+
+last_wifi= last_batt= last_pir=
+setv() {
+	eval "[ \"\$last_$1\" = \"\$2\" ]" && return 0
+	raptorctl rod set-var "$1" "$2" >/dev/null 2>&1 && eval "last_$1=\$2"
+}
+
+n=0
+pir_until=0
+while :; do
+	if ! pidof rod >/dev/null 2>&1; then
+		last_wifi= last_batt= last_pir=
+		n=0
+		sleep 5
+		continue
+	fi
+	if [ $((n % 15)) -eq 0 ]; then
+		add_elem
+		# a fresh rod has no vars: send everything again
+		[ "$n" -eq 0 ] && last_wifi= last_batt= last_pir=
+	fi
+
+	if [ $((n % 3)) -eq 0 ]; then
+		if r=$(atbm-rssi 2>/dev/null); then setv wifi "${r}dBm"; else setv wifi off; fi
+	fi
+
+	if [ $((n % 30)) -eq 0 ]; then
+		b=$(atbm6461-battery 2>/dev/null |
+			sed -n 's/^battery: voltage=[0-9]* capacity=\([0-9]*\) charge_status=\([0-9]*\).*/\1 \2/p')
+		if [ -n "$b" ]; then
+			set -- $b
+			if [ "$2" != 0 ]; then setv batt "$1%+"; else setv batt "$1%"; fi
+		else
+			setv batt "?"
+		fi
+	fi
+
+	now=$(cut -d. -f1 /proc/uptime)
+	[ "$(mcu-cmd pir 2>/dev/null)" = 1 ] && pir_until=$((now + PIR_HOLD))
+	if [ "$now" -lt "$pir_until" ]; then setv pir motion; else setv pir -; fi
+
+	n=$((n + 1))
+	sleep 2
+done

@@ -1,0 +1,32 @@
+#!/bin/sh
+# S32osdstatus -- battery / Wi-Fi / PIR status line on the OSD (after S31raptor).
+
+PIDFILE=/run/zrt-osd-status.pid
+DAEMON=/usr/bin/zrt-osd-status
+
+start() {
+	[ -x "$DAEMON" ] || return 0
+	# the root overlay ships on every camera: only the ATBM6461 MCU boards have the sources
+	[ -x /usr/bin/mcu-cmd ] && [ -x /usr/bin/atbm6461-battery ] || return 0
+	# nothing to draw on when the OSD is off ([osd] enabled = false)
+	[ "$(raptorctl config get osd enabled 2>/dev/null | tr -d '\r\n')" = false ] && return 0
+	if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
+		return 0
+	fi
+	start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON"
+}
+
+stop() {
+	# a shell script: -x would not match the running /bin/sh
+	if [ -f "$PIDFILE" ]; then
+		kill "$(cat "$PIDFILE")" 2>/dev/null || true
+		rm -f "$PIDFILE"
+	fi
+}
+
+case "$1" in
+	start) start ;;
+	stop) stop ;;
+	restart) stop; start ;;
+	*) echo "Usage: $0 {start|stop|restart}" >&2; exit 1 ;;
+esac
