@@ -1,0 +1,105 @@
+From: CapnRon <capnron@users.noreply.github.com>
+Subject: [PATCH] t23: fast start: adopt the kernel's NCU buffer in AddSensor
+
+The kernel's fast-start prime installs the ISP NCU (MDNS) buffer at the rmem
+head (fs_ncu_size bytes) and dma_fast_start_reserve() reserves that region as
+"fastncu". IMP_ISP_AddSensor then asked GET_BUF for the same size and
+allocated a second "ncubuf", so the head copy stayed reserved but unused:
+6774784 bytes of the 25952256-byte arena on the Wansview A1 1080p layout.
+The arena ended full (rmem peak 25236 KB of 25344 KB, 108 KB free) and every
+later allocation, such as the OSD bitmaps, failed with "free 0 KB".
+
+Hand the head buffer to AddSensor through DMA_FastStartTakeNcu(), like
+DMA_FastStartTakePool0() does for the primed channel 0 buffers. SET_BUF then
+installs the address the ISP already uses. Without fast start, or when the
+reserve was not taken, nothing changes.
+
+diff -ru a/src/dma_alloc.c b/src/dma_alloc.c
+--- a/src/dma_alloc.c	2026-12-28 13:28:54.977219767 +0800
++++ b/src/dma_alloc.c	2026-12-28 13:29:15.366285555 +0800
+@@ -689,6 +689,7 @@
+  */
+ static int g_fs_checked;
+ static IMPDMABufferInfo g_fs_pool0;
++static IMPDMABufferInfo g_fs_ncu;   /* the kernel's NCU buffer at the rmem head, until AddSensor adopts it */
+ static uint32_t g_fs_frame, g_fs_nrvbs;
+ 
+ static int dma_fs_param(const char *name, uint32_t *v)
+@@ -744,6 +745,7 @@
+     }
+     g_fs_frame = frame;
+     g_fs_nrvbs = n;
++    g_fs_ncu = head;
+     LOG_DMA("fast start: RVBMPool0 %ux%u x%u at 0x%08x (kernel-primed channel 0)", w, h, n, paddr);
+ }
+ 
+@@ -761,12 +763,40 @@
+     memset(&g_fs_pool0, 0, sizeof(g_fs_pool0));
+     return 0;
+ }
++/*
++ * The kernel's prime already gave the ISP its NCU (MDNS) buffer at the rmem head (fs_ncu_size bytes, the
++ * "fastncu" extent above).  IMP_ISP_AddSensor then asks GET_BUF for the same size and used to allocate a
++ * second buffer, so the head copy stayed reserved but unused: 6.5 MB of a 25 MB arena on the T23 1080p
++ * layout, which left the arena full (OSD bitmaps failed with 0 KB free).  Hand the head buffer to AddSensor
++ * instead; its SET_BUF then installs the address the ISP already uses.
++ */
++int DMA_FastStartTakeNcu(int size, IMPDMABufferInfo *info)
++{
++    if (info == NULL || size <= 0 || dma_init() < 0)
++        return -1;
++    dma_fast_start_reserve();
++    if (g_fs_ncu.phys_addr == 0)
++        return -1;
++    if (rmem_arena_round((size_t)size) > g_fs_ncu.size) {
++        IMP_LOG_ERR("DMA", "fast start: NCU buffer of %d bytes > kernel NCU %u bytes, not adopted",
++                    size, g_fs_ncu.size);
++        return -1;
++    }
++    *info = g_fs_ncu;
++    memset(&g_fs_ncu, 0, sizeof(g_fs_ncu));
++    return 0;
++}
+ #else
+ int DMA_FastStartTakePool0(int frame_size, int count, IMPDMABufferInfo *info)
+ {
+     (void)frame_size; (void)count; (void)info;
+     return -1;
+ }
++int DMA_FastStartTakeNcu(int size, IMPDMABufferInfo *info)
++{
++    (void)size; (void)info;
++    return -1;
++}
+ #endif
+ 
+ static int dma_alloc_descriptor_internal(int pool_id, IMPDMABufferInfo *info_out, int size, const char *tag, int top)
+diff -ru a/src/dma_alloc.h b/src/dma_alloc.h
+--- a/src/dma_alloc.h	2026-12-28 13:28:54.977262254 +0800
++++ b/src/dma_alloc.h	2026-12-28 13:29:15.366414943 +0800
+@@ -48,6 +48,7 @@
+ int DMA_FreePhys(uint32_t phys_addr);
+ /* T23 fast start (#1173): the kernel-primed channel 0 buffers (RVBMPool0) if they match frame_size x count. */
+ int DMA_FastStartTakePool0(int frame_size, int count, IMPDMABufferInfo *info);
++int DMA_FastStartTakeNcu(int size, IMPDMABufferInfo *info);
+ 
+ /**
+  * Translate DMA physical address to virtual address.
+diff -ru a/src/isp/isp_tseries.c b/src/isp/isp_tseries.c
+--- a/src/isp/isp_tseries.c	2026-12-28 13:28:54.977935675 +0800
++++ b/src/isp/isp_tseries.c	2026-12-28 13:29:15.367104359 +0800
+@@ -6267,6 +6267,14 @@
+         printf("error(%s,%d): maloc err\n", "IMP_ISP_AddSensor", 0x1e3);
+         return -1;
+     }
++#if defined(PLATFORM_T23)
++    if (DMA_FastStartTakeNcu((int)TXISP_BUF_GET_SIZE(buf_info), (IMPDMABufferInfo *)ncu_alloc) == 0) {
++        /* fast start: the NCU buffer the kernel's prime already installed (dma_alloc.c) */
++        IMP_LOG_NOTICE("IMP-ISP", "fast start: ncubuf adopts the kernel NCU buffer 0x%08x (%u bytes)",
++                       (unsigned)((IMPDMABufferInfo *)ncu_alloc)->phys_addr,
++                       (unsigned)TXISP_BUF_GET_SIZE(buf_info));
++    } else
++#endif
+     if (IMP_Alloc(ncu_alloc, TXISP_BUF_GET_SIZE(buf_info), "ncubuf") != 0) {
+         printf("error(%s,%d): IMP_Alloc\n", "IMP_ISP_AddSensor", 0x1e8);
+         return -1;
